@@ -1,0 +1,22 @@
+[package]
+name = "elba-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Elba 2.0 'Whiskey Uannar' - terminal front-end"
+license = "MIT"
+
+[[bin]]
+name = "elba"
+path = "src/main.rs"
+
+[dependencies]
+elba-core = { path = "../elba-core" }
+ratatui = { version = "=0.28.1", default-features = false, features = ["crossterm"] }
+crossterm = "=0.28.1"
+getrandom = "=0.2.15"
+zeroize = "1"
+libc = "0.2"
+unicode-width = "0.1"
+
+[dev-dependencies]
+tempfile = "=3.10.1"
