@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/elba-platform", "crates/elba-core", "crates/elba-cli"]
+members = ["crates/elba-platform", "crates/elba-core", "crates/elba-app", "crates/elba-cli"]
 
 [profile.release]
 lto = true
