@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Self-test of the cryptographic primitives
+        run: cargo run --locked -q -p elba-cli -- --selftest
+      - name: Clippy (correctness lints are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -A clippy::all -D clippy::correctness
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: No network code (sources, dependencies, and the built binary)
+        run: |
+          cargo build --release --locked -p elba-cli
+          sh scripts/check-no-network.sh target/release/elba
+      - name: Known vulnerabilities
+        run: cargo audit
+      - name: Licences, sources, bans
+        run: cargo deny check

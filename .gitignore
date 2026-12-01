@@ -3,3 +3,7 @@
 *.elba.bak
 .DS_Store
 .env
+
+# test fixture made by Elba 2.0 (format v1)
+!crates/elba-core/tests/fixtures/*.elba
+*.bak
