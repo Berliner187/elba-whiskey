@@ -3,6 +3,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Longest accepted input: 512 characters, 4 bytes each in UTF-8.
+const MAX_BYTES: usize = 512 * 4;
+
 pub struct Field {
     pub label: String,
     pub value: Zeroizing<String>,
@@ -11,10 +14,15 @@ pub struct Field {
 
 impl Field {
     pub fn new(label: &str, masked: bool) -> Field {
-        Field { label: label.to_string(), value: Zeroizing::new(String::new()), masked }
+        Field::with(label, masked, "")
     }
+    /// The buffer is allocated once, large enough for the longest allowed input
+    /// (512 chars, up to 4 bytes each), so typing never reallocates and never leaves an
+    /// un-wiped copy of the text behind.
     pub fn with(label: &str, masked: bool, value: &str) -> Field {
-        Field { label: label.to_string(), value: Zeroizing::new(value.to_string()), masked }
+        let mut v = Zeroizing::new(String::with_capacity(MAX_BYTES.max(value.len())));
+        v.push_str(value);
+        Field { label: label.to_string(), value: v, masked }
     }
 }
 
@@ -91,7 +99,14 @@ impl Form {
     pub fn lines(&self, th: &ThemeCtx, blink_on: bool) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         for (i, f) in self.fields.iter().enumerate() {
-            let shown: String = if f.masked { "*".repeat(f.value.chars().count()) } else { f.value.to_string() };
+            // A masked field shows a fixed-length mask: the length of a secret is a secret too.
+            let shown: String = if !f.masked {
+                f.value.to_string()
+            } else if f.value.is_empty() {
+                String::new()
+            } else {
+                "*".repeat(crate::util::MASK_LEN)
+            };
             let focused = i == self.focus;
             let mut spans = vec![
                 Span::styled(format!(" {} ", f.label), th.a1()),

@@ -168,9 +168,13 @@ fn password_field_never_shows_the_text() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = new_app(&dir);
     skip_intro(&mut app);
+    typ(&mut app, "ab");
+    let short = render(&app).matches('*').count();
     typ(&mut app, "super secret phrase");
     let r = render(&app);
-    assert!(!r.contains("super secret") && r.contains("*******************"));
+    assert!(!r.contains("super secret"));
+    assert_eq!(r.matches('*').count(), short, "the mask must not reveal the length");
+    assert_eq!(short, 8);
 }
 
 #[test]
@@ -718,6 +722,7 @@ fn folders_roundtrip_through_the_ui() {
     assert_eq!(std::fs::read(out.join("project/a/b/data.bin")).unwrap(), blob(150_000, 3));
 }
 
+#[cfg(unix)]
 #[test]
 fn bad_import_paths_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -924,4 +929,63 @@ fn animation_toggle_and_recalibration_in_settings() {
     typ(&mut app, "correct horse battery");
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Resources, "same password still unlocks after re-wrap");
+}
+
+const V1_VAULT: &[u8] = include_bytes!("../../../elba-core/tests/fixtures/v1.elba");
+
+#[test]
+fn old_format_vault_asks_before_upgrading_then_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("vault.elba"), V1_VAULT).unwrap();
+    let mut app = new_app(&dir);
+    skip_intro(&mut app);
+    assert_eq!(app.screen, Screen::Login);
+
+    typ(&mut app, "pw");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Migrate);
+    let r = render(&app);
+    assert!(r.contains("format 1") && r.contains("vault.elba.v1.bak"), "{r}");
+    assert_eq!(std::fs::read(dir.path().join("vault.elba")).unwrap(), V1_VAULT, "nothing changes before Y");
+
+    typ(&mut app, "n");
+    assert_eq!(app.screen, Screen::Login);
+    assert!(app.migrate_pw.is_none());
+
+    typ(&mut app, "pw");
+    press(&mut app, KeyCode::Enter);
+    typ(&mut app, "y");
+    assert_eq!(app.screen, Screen::Resources, "{}", render(&app));
+    assert!(render(&app).contains("Dprofile"));
+    assert_eq!(std::fs::read(dir.path().join("vault.elba.v1.bak")).unwrap(), V1_VAULT);
+}
+
+#[test]
+fn editing_an_entry_keeps_totp_fields_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = created(&dir);
+    add(&mut app, "GitHub", "me", "pw-one");
+    let id = app.items[0].0;
+    // data the terminal screen cannot show, written as the desktop app would
+    {
+        let v = app.vault.as_mut().unwrap();
+        let mut c = v.get_credential(id).unwrap();
+        c.totp = Some(elba_core::items::Totp { secret: vec![1, 2, 3], digits: 6, period: 30, algorithm: 0 });
+        c.fields.push(elba_core::items::CustomField { name: "pin".into(), value: "1234".into(), hidden: true });
+        c.favorite = true;
+        v.set_inline(id, &c.encode().unwrap()).unwrap();
+    }
+    app.open_view(id);
+    app.start_edit(Some(id));
+    app.form.fields[2].value.clear();
+    for ch in "pw-two".chars() {
+        app.form.fields[2].value.push(ch);
+    }
+    app.save_entry();
+    let c = app.vault.as_ref().unwrap().get_credential(id).unwrap();
+    assert_eq!(c.password, "pw-two");
+    assert_eq!(c.history.len(), 1);
+    assert_eq!(c.history[0].password, "pw-one");
+    assert!(c.totp.is_some() && c.favorite);
+    assert_eq!(c.fields[0].value, "1234");
 }

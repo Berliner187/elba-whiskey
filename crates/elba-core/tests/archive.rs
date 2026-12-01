@@ -1,3 +1,6 @@
+//! Unix-only for now: relies on symlinks and mode bits. Windows coverage comes with a real
+//! Windows run (see SPEC.md, stage 1 notes).
+#![cfg(unix)]
 mod common;
 use common::*;
 use elba_core::{archive, Error, ItemKind, Vault, BLOCK_SIZE};
@@ -122,7 +125,7 @@ fn import_failure_leaves_vault_unchanged() {
     let src = d.path().join("src");
     make_tree(&src);
     std::fs::write(src.join("a/unreadable"), b"x").unwrap();
-    std::fs::set_permissions(src.join("a/unreadable"), std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(src.join("a/unreadable"), std::fs::Permissions::from_mode(0o000)).unwrap();
     let before = v.list().len();
     let r = archive::import_dir(&mut v, &src, "src");
     if unsafe_is_root() {

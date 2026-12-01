@@ -91,6 +91,7 @@ fn key_wrap_and_header_mac() -> bool {
     let bad_aad = unwrap_mk(&kek, &nonce, b"aaX", &w).is_err();
 
     let h = Header {
+        version: crate::header::V2,
         kdf: KdfParams::new(64, 1, 1),
         salt: [1; 32],
         vault_id: [2; 16],

@@ -560,17 +560,15 @@ impl Editor {
 
     pub fn word_left(&mut self, extend: bool) {
         self.begin_move(extend);
-        loop {
-            if self.cx == 0 {
-                if self.cy == 0 { break }
+        if self.cx == 0 {
+            if self.cy > 0 {
                 self.cy -= 1;
                 self.cx = self.lines[self.cy].len();
-                break;
             }
+        } else {
             let l = &self.lines[self.cy];
             while self.cx > 0 && l[self.cx - 1] == ' ' { self.cx -= 1 }
             while self.cx > 0 && l[self.cx - 1] != ' ' { self.cx -= 1 }
-            break;
         }
         self.want_col = None;
     }

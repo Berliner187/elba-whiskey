@@ -16,7 +16,7 @@ postcard = { version = "=1.0.10", features = ["use-std"] }
 unicode-normalization = "0.1"
 fs4 = { version = "=0.8.4", features = ["sync"] }
 tar = { version = "=0.4.40", default-features = false }
-libc = "0.2"
+elba-platform = { path = "../elba-platform" }
 # Version pins that keep the tree buildable on older toolchains (no edition-2024 crates).
 zeroize_derive = "=1.4.2"
 base64ct = "=1.6.0"

@@ -1,3 +1,13 @@
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Width of the mask shown instead of a secret.
+pub const MASK_LEN: usize = 8;
+
 /// Unix seconds -> "YYYY-MM-DD HH:MM" (UTC).
 pub fn fmt_ts(secs: i64) -> String {
     let days = secs.div_euclid(86_400);

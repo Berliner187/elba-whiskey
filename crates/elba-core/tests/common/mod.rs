@@ -47,12 +47,15 @@ pub fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 }
 
 pub fn make_tree(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(root.join("a/b/empty")).unwrap();
     std::fs::write(root.join("top.txt"), b"hello").unwrap();
     std::fs::write(root.join("sp ace.md"), b"# md").unwrap();
     std::fs::write(root.join("a/b/data.bin"), data(300_000, 1)).unwrap();
     std::fs::write(root.join("a/\u{438}\u{43c}\u{44f}.txt"), "unicode name").unwrap();
     std::fs::write(root.join("run.sh"), b"#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }

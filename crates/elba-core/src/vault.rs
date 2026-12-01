@@ -3,16 +3,17 @@ use crate::crypto::{
     Key, Keys, Kind, BLOCK_SIZE, PAYLOAD,
 };
 use crate::error::{Error, Result};
-use crate::header::{Header, HEADERS_TOTAL, HEADER_SIZE};
-use crate::index::{Body, Index, Item, ItemId, ItemInfo, ItemKind};
+use crate::header::{Header, HEADERS_TOTAL, HEADER_SIZE, V1, V2};
+use crate::index::{Body, Index, IndexV1, Item, ItemId, ItemInfo, ItemKind, FORMAT};
+use crate::items::{Credential, SCHEMA_CURRENT};
 use crate::kdf::{derive_kek, KdfParams};
 use fs4::FileExt as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt as _, OpenOptionsExt};
-use std::path::Path;
+use elba_platform::fs::{FileExt as _, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The file grows in steps of 8 MiB; free space is random bytes.
 const GROW_BLOCKS: usize = 128;
@@ -31,10 +32,20 @@ impl Default for CreateOptions {
 }
 
 struct WrapUpdate {
+    version: u8,
     kdf: KdfParams,
     salt: [u8; 32],
     nonce: [u8; 24],
     wrapped: [u8; 48],
+}
+
+/// Result of [`Vault::migrate`].
+#[derive(Debug)]
+pub struct Migration {
+    pub items: usize,
+    pub credentials: usize,
+    /// `None` if the vault was already current.
+    pub backup: Option<PathBuf>,
 }
 
 pub struct Vault {
@@ -115,6 +126,7 @@ impl Vault {
         let vault_id: [u8; 16] = random_array()?;
         let mk = Zeroizing::new(random_array::<32>()?);
         let mut header = Header {
+            version: V2,
             kdf: opts.kdf,
             salt,
             vault_id,
@@ -150,6 +162,12 @@ impl Vault {
     }
 
     pub fn open(path: &Path, password: &str) -> Result<Vault> {
+        Self::open_inner(path, password, false)
+    }
+
+    /// With `allow_legacy` a v1 vault is opened read-only in practice: every write path
+    /// refuses to commit until [`Vault::migrate`] has upgraded it.
+    fn open_inner(path: &Path, password: &str, allow_legacy: bool) -> Result<Vault> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         lock(&file)?;
         let len = file.metadata()?.len();
@@ -186,10 +204,14 @@ impl Vault {
             if !Header::verify_mac(&buf, &keys.mac) {
                 continue;
             }
+            if h.version == V1 && !allow_legacy {
+                // Password and header MAC are verified: this is the right vault, just old.
+                return Err(Error::NeedsMigration);
+            }
             let Ok((index, busy)) = load_index(&file, &h, &keys, total_blocks) else {
                 continue;
             };
-            return Ok(Vault {
+            let mut v = Vault {
                 file,
                 keys,
                 header: h,
@@ -198,19 +220,151 @@ impl Vault {
                 busy,
                 pending_wipe: Vec::new(),
                 alloc_hint: 0,
-            });
+            };
+            v.recover_pending();
+            return Ok(v);
         }
         Err(Error::WrongPasswordOrCorrupt)
     }
 
     /// Wipe freed blocks and release the vault.
     pub fn close(mut self) -> Result<()> {
+        self.finish_wipes()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Blocks the index says were left unwiped (the program died before it could):
+    /// wipe them now. Best effort: a read-only medium must not lock the user out.
+    fn recover_pending(&mut self) {
+        if self.index.pending.is_empty() {
+            return;
+        }
+        let mut list: Vec<u64> = self
+            .index
+            .pending
+            .iter()
+            .copied()
+            .filter(|&b| (b as usize) < self.busy.len() && !self.busy[b as usize])
+            .collect();
+        list.sort_unstable();
+        list.dedup();
+        for &b in &list {
+            self.busy[b as usize] = true;
+        }
+        self.pending_wipe = list;
+        let _ = self.finish_wipes();
+    }
+
+    /// Wipe everything queued, then, if the stored index still lists blocks, record that
+    /// nothing is pending any more.
+    fn finish_wipes(&mut self) -> Result<()> {
         for b in std::mem::take(&mut self.pending_wipe) {
             self.wipe_block(b)?;
             self.free_block(b);
         }
-        self.file.sync_all()?;
+        if self.header.version == V2 && !self.index.pending.is_empty() {
+            let idx = self.index.clone();
+            self.commit_inner(idx, None, Vec::new(), true)?;
+        }
         Ok(())
+    }
+
+    /// Format version of the open vault (always 2 for a vault that opened normally).
+    pub fn format_version(&self) -> u8 {
+        self.header.version
+    }
+
+    /// Upgrade an Elba 2.0 (v1) vault in place.
+    ///
+    /// Order: authenticate, copy the file to `<name>.v1.bak`, rewrite every credential in the
+    /// new layout, re-wrap the master key under a v2 header (this also erases the old header
+    /// from the file), close, reopen and check that everything reads back. The backup keeps
+    /// the old password and the old format: delete it once you are happy.
+    pub fn migrate(path: &Path, password: &str) -> Result<Migration> {
+        let mut v = Self::open_inner(path, password, true)?;
+        let items = v.index.items.len();
+        if v.header.version == V2 {
+            v.close()?;
+            return Ok(Migration { items, credentials: 0, backup: None });
+        }
+        let backup = v.backup_copy(path)?;
+
+        let mut idx = v.index.clone();
+        let mut credentials = 0usize;
+        for it in idx.items.values_mut() {
+            if it.kind == ItemKind::Credential {
+                if let Body::Inline(bytes) = &mut it.body {
+                    let cred = Credential::decode_schema(bytes, it.schema)?;
+                    let enc = cred.encode()?;
+                    bytes.zeroize();
+                    *bytes = enc.to_vec();
+                    credentials += 1;
+                }
+            }
+            it.schema = SCHEMA_CURRENT;
+        }
+
+        let kdf = v.header.kdf;
+        let kek_old = derive_kek(password, &v.header.salt, &kdf)?;
+        let mk = unwrap_mk(&kek_old, &v.header.wrap_nonce, &v.header.static_aad(), &v.header.wrapped_mk)?;
+        let salt: [u8; 32] = random_array()?;
+        let nonce: [u8; 24] = random_array()?;
+        let mut h2 = v.header.clone();
+        h2.version = V2;
+        h2.salt = salt;
+        let kek_new = derive_kek(password, &salt, &kdf)?;
+        let wrapped = wrap_mk(&kek_new, &nonce, &h2.static_aad(), &mk)?;
+        v.commit(idx, Some(WrapUpdate { version: V2, kdf, salt, nonce, wrapped }), Vec::new())?;
+        v.close()?;
+
+        let w = Self::open(path, password)?;
+        if w.index.items.len() != items {
+            return Err(Error::Corrupt("migration: item count changed"));
+        }
+        for (id, it) in &w.index.items {
+            if it.kind == ItemKind::Credential {
+                w.get_credential(*id)?;
+            }
+        }
+        w.close()?;
+        Ok(Migration { items, credentials, backup: Some(backup) })
+    }
+
+    /// Byte-for-byte copy of the (encrypted) file next to it, never overwriting anything.
+    fn backup_copy(&self, path: &Path) -> Result<PathBuf> {
+        let len = self.file.metadata()?.len();
+        let name = path
+            .file_name()
+            .ok_or(Error::InvalidParams("vault path"))?
+            .to_string_lossy()
+            .into_owned();
+        for n in 0..100 {
+            let suffix = if n == 0 { ".v1.bak".to_string() } else { format!(".v1.bak{}", n + 1) };
+            let target = path.with_file_name(format!("{name}{suffix}"));
+            let out = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let res = (|| -> Result<()> {
+                let mut buf = vec![0u8; 1 << 20];
+                let mut off = 0u64;
+                while off < len {
+                    let n = (buf.len() as u64).min(len - off) as usize;
+                    self.file.read_exact_at(&mut buf[..n], off)?;
+                    out.write_all_at(&buf[..n], off)?;
+                    off += n as u64;
+                }
+                out.sync_all()?;
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = std::fs::remove_file(&target);
+            }
+            return res.map(|_| target);
+        }
+        Err(Error::AlreadyExists)
     }
 
     /// Crypto-erase: destroy both headers (salt and wrapped key) and delete the file.
@@ -288,6 +442,7 @@ impl Vault {
                 created: t,
                 modified: t,
                 version: 1,
+                schema: SCHEMA_CURRENT,
                 body: Body::Inline(data.to_vec()),
             },
         );
@@ -302,6 +457,19 @@ impl Vault {
         }
     }
 
+    /// Read a credential, whatever layout it was stored in.
+    pub fn get_credential(&self, id: ItemId) -> Result<Credential> {
+        let it = self.index.items.get(&id).ok_or(Error::NotFound)?;
+        if it.kind != ItemKind::Credential {
+            return Err(Error::InvalidParams("item is not a credential"));
+        }
+        match &it.body {
+            Body::Inline(v) => Credential::decode_schema(v, it.schema),
+            Body::Blob { .. } => Err(Error::Corrupt("credential body")),
+        }
+    }
+
+    /// `data` must be in the current layout (for credentials: `Credential::encode`).
     pub fn set_inline(&mut self, id: ItemId, data: &[u8]) -> Result<()> {
         if data.len() > MAX_INLINE {
             return Err(Error::TooLarge);
@@ -312,6 +480,7 @@ impl Vault {
             return Err(Error::InvalidParams("item is a file"));
         }
         it.body = Body::Inline(data.to_vec());
+        it.schema = SCHEMA_CURRENT;
         it.modified = now();
         it.version += 1;
         self.commit(idx, None, Vec::new())
@@ -359,6 +528,7 @@ impl Vault {
                 created: t,
                 modified: t,
                 version: 1,
+                schema: SCHEMA_CURRENT,
                 body: Body::Blob { len, blocks: blocks.clone() },
             },
         );
@@ -505,12 +675,42 @@ impl Vault {
         let kek_new = derive_kek(new, &salt, &kdf)?;
         let wrapped = wrap_mk(&kek_new, &nonce, &h2.static_aad(), &mk)?;
         let idx = self.index.clone();
-        self.commit(idx, Some(WrapUpdate { kdf, salt, nonce, wrapped }), Vec::new())
+        self.commit(idx, Some(WrapUpdate { version: self.header.version, kdf, salt, nonce, wrapped }), Vec::new())
     }
 
     // ---------------------------------------------------------------- commit
 
     fn commit(&mut self, new_index: Index, wrap: Option<WrapUpdate>, freed: Vec<u64>) -> Result<()> {
+        self.commit_inner(new_index, wrap, freed, false)
+    }
+
+    /// `final_wipe`: used when closing or recovering. Everything that became unreferenced is
+    /// wiped right after the header lands and the stored index lists nothing as pending.
+    fn commit_inner(
+        &mut self,
+        mut new_index: Index,
+        wrap: Option<WrapUpdate>,
+        freed: Vec<u64>,
+        final_wipe: bool,
+    ) -> Result<()> {
+        let target_version = wrap.as_ref().map_or(self.header.version, |w| w.version);
+        if target_version != V2 {
+            return Err(Error::NeedsMigration);
+        }
+        new_index.format = FORMAT;
+        let old_region: Vec<u64> = if self.header.generation > 0 {
+            (self.header.index_start..self.header.index_start + self.header.index_blocks).collect()
+        } else {
+            Vec::new()
+        };
+        // Everything not yet wiped stays listed in the stored index until a later commit
+        // (or close) confirms the wipe, so a crash cannot strand unwiped blocks.
+        let mut listed: Vec<u64> =
+            freed.iter().chain(old_region.iter()).chain(self.pending_wipe.iter()).copied().collect();
+        listed.sort_unstable();
+        listed.dedup();
+        new_index.pending = if final_wipe { Vec::new() } else { listed };
+
         let plain = Zeroizing::new(
             postcard::to_stdvec(&new_index).map_err(|e| Error::Encode(e.to_string()))?,
         );
@@ -541,6 +741,7 @@ impl Vault {
             h.index_start = start;
             h.index_blocks = n as u64;
             h.index_len = plain.len() as u64;
+            h.version = target_version;
             if let Some(w) = &wrap {
                 h.kdf = w.kdf;
                 h.salt = w.salt;
@@ -564,11 +765,6 @@ impl Vault {
         };
 
         // Committed. Update in-memory state.
-        let old_region: Vec<u64> = if self.header.generation > 0 {
-            (self.header.index_start..self.header.index_start + self.header.index_blocks).collect()
-        } else {
-            Vec::new()
-        };
         let old_slot = self.active_slot;
         self.header = h;
         self.active_slot = old_slot ^ 1;
@@ -581,12 +777,18 @@ impl Vault {
         }
 
         // Blocks freed one commit ago are no longer referenced by any header: wipe them.
-        for b in std::mem::take(&mut self.pending_wipe) {
+        let mut now: Vec<u64> = std::mem::take(&mut self.pending_wipe);
+        let later: Vec<u64> = freed.into_iter().chain(old_region).collect();
+        if final_wipe {
+            now.extend(later);
+        } else {
+            self.pending_wipe = later;
+        }
+        for b in now {
             self.wipe_block(b)?;
             self.free_block(b);
         }
         self.file.sync_data()?;
-        self.pending_wipe = freed.into_iter().chain(old_region).collect();
         Ok(())
     }
 
@@ -713,7 +915,17 @@ fn load_index(
         plain.extend_from_slice(&p);
     }
     plain.truncate(h.index_len as usize);
-    let index: Index = postcard::from_bytes(&plain).map_err(|_| Error::Corrupt("index decode"))?;
+    let index: Index = if h.version == V1 {
+        postcard::from_bytes::<IndexV1>(&plain)
+            .map(IndexV1::upgrade)
+            .map_err(|_| Error::Corrupt("index decode"))?
+    } else {
+        let i: Index = postcard::from_bytes(&plain).map_err(|_| Error::Corrupt("index decode"))?;
+        if i.format != FORMAT {
+            return Err(Error::Corrupt("index format"));
+        }
+        i
+    };
 
     let mut busy = vec![false; total_blocks];
     for b in h.index_start..end {

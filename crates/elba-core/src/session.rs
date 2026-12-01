@@ -7,13 +7,15 @@
 //! Residual risks (documented to the user): tmpfs pages may be swapped on systems with
 //! unencrypted swap; the program that opens the file may keep its own caches or previews.
 use crate::archive;
-use crate::crypto::{fill_random, random_array};
+use crate::crypto::fill_random;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::crypto::random_array;
 use crate::error::{Error, Result};
 use crate::progress::{CbReader, CbWriter};
 use crate::{ItemId, ItemKind, ProgressFn, Vault};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use elba_platform::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub struct SecureDir {
@@ -262,7 +264,7 @@ fn tree_digest(root: &Path) -> io::Result<blake3::Hash> {
         for e in ents {
             let ft = e.file_type()?;
             let r = rel.join(e.file_name());
-            let rb = r.as_os_str().as_encoded_bytes_compat();
+            let rb = elba_platform::osstr::bytes(r.as_os_str());
             if ft.is_dir() {
                 h.update(b"D");
                 h.update(&(rb.len() as u64).to_le_bytes());
@@ -282,14 +284,6 @@ fn tree_digest(root: &Path) -> io::Result<blake3::Hash> {
     Ok(h.finalize())
 }
 
-trait EncodedBytes {
-    fn as_encoded_bytes_compat(&self) -> Vec<u8>;
-}
-impl EncodedBytes for std::ffi::OsStr {
-    fn as_encoded_bytes_compat(&self) -> Vec<u8> {
-        std::os::unix::ffi::OsStrExt::as_bytes(self).to_vec()
-    }
-}
 
 /// Decrypt a `File` or `Folder` item into the session directory.
 pub fn open_item(dir: &SecureDir, vault: &Vault, id: ItemId) -> Result<Open> {

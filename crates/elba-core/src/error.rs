@@ -20,6 +20,8 @@ pub enum Error {
     Unsupported(&'static str),
     Cancelled,
     Session(String),
+    /// Authenticated, but the vault uses the Elba 2.0 format and must be upgraded first.
+    NeedsMigration,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -42,6 +44,7 @@ impl fmt::Display for Error {
             Error::Unsupported(w) => write!(f, "unsupported: {w}"),
             Error::Cancelled => write!(f, "cancelled"),
             Error::Session(w) => write!(f, "secure session error: {w}"),
+            Error::NeedsMigration => write!(f, "this vault uses the old format and must be upgraded first"),
         }
     }
 }

@@ -15,7 +15,7 @@ ratatui = { version = "=0.28.1", default-features = false, features = ["crosster
 crossterm = "=0.28.1"
 getrandom = "=0.2.15"
 zeroize = "1"
-libc = "0.2"
+elba-platform = { path = "../elba-platform" }
 unicode-width = "0.1"
 
 [dev-dependencies]

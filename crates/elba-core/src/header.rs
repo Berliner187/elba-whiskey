@@ -4,7 +4,10 @@ use crate::kdf::KdfParams;
 
 pub const HEADER_SIZE: usize = 4096;
 pub const HEADERS_TOTAL: u64 = 2 * HEADER_SIZE as u64;
-const VERSION: u8 = 1;
+/// Elba 2.0 layout: index without `format`/`pending`, items without `schema`.
+pub const V1: u8 = 1;
+/// Current layout.
+pub const V2: u8 = 2;
 const BODY_END: usize = 168;
 const MAC_END: usize = 200;
 const MAX_INDEX_BLOCKS: u64 = 1 << 24;
@@ -15,6 +18,7 @@ const MAX_INDEX_BLOCKS: u64 = 1 << 24;
 ///  96 wrap_nonce[24] | 120 wrapped_mk[48] | 168 mac[32] | 200.. random padding
 #[derive(Clone)]
 pub struct Header {
+    pub version: u8,
     pub kdf: KdfParams,
     pub salt: [u8; 32],
     pub vault_id: [u8; 16],
@@ -36,7 +40,7 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 impl Header {
     fn body(&self) -> [u8; BODY_END] {
         let mut b = [0u8; BODY_END];
-        b[0] = VERSION;
+        b[0] = self.version;
         b[4..8].copy_from_slice(&self.kdf.m_kib.to_le_bytes());
         b[8..12].copy_from_slice(&self.kdf.t.to_le_bytes());
         b[12..16].copy_from_slice(&self.kdf.p.to_le_bytes());
@@ -81,12 +85,13 @@ impl Header {
     /// Structural parse of an *unauthenticated* header. Bounds are enforced because the
     /// values are used before the MAC can be checked.
     pub fn parse(buf: &[u8]) -> Result<Header> {
-        if buf.len() < HEADER_SIZE || buf[0] != VERSION || buf[1..4] != [0, 0, 0] {
+        if buf.len() < HEADER_SIZE || !matches!(buf[0], V1 | V2) || buf[1..4] != [0, 0, 0] {
             return Err(Error::WrongPasswordOrCorrupt);
         }
         let kdf = KdfParams::new(u32_at(buf, 4), u32_at(buf, 8), u32_at(buf, 12));
         kdf.validate().map_err(|_| Error::WrongPasswordOrCorrupt)?;
         let h = Header {
+            version: buf[0],
             kdf,
             salt: buf[16..48].try_into().unwrap(),
             vault_id: buf[48..64].try_into().unwrap(),

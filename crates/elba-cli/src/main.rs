@@ -8,7 +8,6 @@ mod editor;
 mod form;
 mod markdown;
 mod gen;
-mod hardening;
 mod theme;
 mod util;
 
@@ -74,7 +73,7 @@ fn main() -> io::Result<()> {
         }
     }
 
-    hardening::apply();
+    elba_platform::hardening::apply();
     let home = config::home_dir();
     let cfg = config::Config::load(&home);
     let path = vault_path.unwrap_or_else(|| home.join("vault.elba"));

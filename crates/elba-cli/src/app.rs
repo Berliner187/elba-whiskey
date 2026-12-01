@@ -48,6 +48,7 @@ pub enum Screen {
     #[allow(dead_code)]
     Placeholder,
     ConfirmErase,
+    Migrate,
     Notes,
     NoteEditor,
     NoteTitle,
@@ -70,6 +71,7 @@ enum Pending {
     ChangeMp,
     Erase,
     Recalibrate,
+    Migrate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,9 @@ pub struct App {
     session: Option<files::SessionState>,
     file_target: Option<ItemId>,
     pub launch_apps: bool,
+    /// Password typed for a vault that needs the format upgrade; kept only while the
+    /// confirmation screen is up.
+    migrate_pw: Option<Zeroizing<String>>,
 }
 
 pub struct FileRow {
@@ -203,6 +208,7 @@ impl App {
             job: None,
             session: None,
             file_target: None,
+            migrate_pw: None,
             launch_apps: true,
         };
         if first_run {
@@ -284,6 +290,7 @@ impl App {
         self.view = None;
         self.input.clear();
         self.edit_id = None;
+        self.migrate_pw = None;
         self.form = login_form();
         self.go(Screen::Login);
         if !msg.is_empty() {
@@ -315,7 +322,7 @@ impl App {
     fn open_view(&mut self, id: ItemId) {
         let cred = {
             let Some(v) = &self.vault else { return };
-            match v.get_inline(id).and_then(|b| Credential::decode(&b)) {
+            match v.get_credential(id) {
                 Ok(c) => c,
                 Err(e) => {
                     self.say(Kind::Err, format!("Cannot read entry: {e}"));
@@ -358,6 +365,7 @@ impl App {
             Screen::ChangeMp => self.key_change_mp(k),
             Screen::ConfirmDelete => self.key_confirm_delete(k),
             Screen::ConfirmErase => self.key_confirm_erase(k),
+            Screen::Migrate => self.key_migrate(k),
             Screen::Settings | Screen::SetAccent | Screen::SetTheme | Screen::SetKdf | Screen::SetLock => {
                 self.key_menu(k)
             }
@@ -561,13 +569,29 @@ impl App {
         if generated {
             password = gen::generate(20, gen::Charset::default());
         }
-        let cred = Credential {
-            service: service.clone(),
-            login: self.form.value(1).to_string(),
-            password: password.to_string(),
-            url: self.form.value(3).trim().to_string(),
-            notes: self.form.value(4).to_string(),
+        // Editing keeps what this screen does not show (TOTP, custom fields, history, favorite).
+        let mut cred = match (self.edit_id, &self.vault) {
+            (Some(id), Some(v)) => match v.get_credential(id) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.say(Kind::Err, format!("Cannot read entry: {e}"));
+                    return;
+                }
+            },
+            _ => Credential::default(),
         };
+        cred.service = service.clone();
+        cred.login = self.form.value(1).to_string();
+        if cred.password != password.as_str() && !cred.password.is_empty() {
+            cred.history.insert(
+                0,
+                elba_core::items::HistoryEntry { password: cred.password.clone(), replaced: util::now_secs() },
+            );
+            cred.history.truncate(elba_core::items::HISTORY_MAX);
+        }
+        cred.password = password.to_string();
+        cred.url = self.form.value(3).trim().to_string();
+        cred.notes = self.form.value(4).to_string();
         let bytes = match cred.encode() {
             Ok(b) => b,
             Err(e) => {
@@ -722,6 +746,21 @@ impl App {
                 }
             }
             FormEvent::None => {}
+        }
+    }
+
+    fn key_migrate(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.busy = Some("Upgrading the vault...".into());
+                self.pending = Some(Pending::Migrate);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.migrate_pw = None;
+                self.form = login_form();
+                self.go(Screen::Login);
+            }
+            _ => {}
         }
     }
 
@@ -902,7 +941,41 @@ impl App {
                         self.say(Kind::Err, "Wrong password, or this is not a vault file.");
                     }
                     Err(Error::Locked) => self.say(Kind::Err, "The vault is open in another process."),
+                    Err(Error::NeedsMigration) => {
+                        self.migrate_pw = Some(pw);
+                        self.go(Screen::Migrate);
+                    }
                     Err(e) => self.say(Kind::Err, e.to_string()),
+                }
+            }
+            Pending::Migrate => {
+                let Some(pw) = self.migrate_pw.take() else {
+                    self.go(Screen::Login);
+                    return;
+                };
+                match Vault::migrate(&self.path, &pw) {
+                    Ok(m) => match Vault::open(&self.path, &pw) {
+                        Ok(v) => {
+                            self.vault = Some(v);
+                            self.failed_attempts = 0;
+                            self.load_items();
+                            self.sel = 0;
+                            self.go(Screen::Resources);
+                            let b = m.backup.map(|p| p.display().to_string()).unwrap_or_default();
+                            self.say(Kind::Ok, format!("Upgraded to format 2. Old copy: {b}"));
+                        }
+                        Err(e) => {
+                            self.go(Screen::Login);
+                            self.say(Kind::Err, format!("Upgraded, but cannot reopen: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        self.go(Screen::Login);
+                        self.say(
+                            Kind::Err,
+                            format!("Upgrade failed: {e}. If a .v1.bak copy exists next to the vault, it is intact."),
+                        );
+                    }
                 }
             }
             Pending::Create => {
@@ -1047,6 +1120,7 @@ impl App {
                 ),
                 Screen::ChangeMp => self.draw_form_screen(f, body, "ELBA/MASTER-PASSWORD", self.strength_lines(2)),
                 Screen::ConfirmDelete => self.draw_confirm_delete(f, body),
+                Screen::Migrate => self.draw_migrate(f, body),
                 Screen::ConfirmErase => self.draw_form_screen(
                     f,
                     body,
@@ -1353,7 +1427,7 @@ impl App {
         };
         lines.push(kv("Service:", v.cred.service.clone(), self.th.a4()));
         lines.push(kv("Login:", v.cred.login.clone(), self.th.a4()));
-        let pw = if v.revealed_until.is_some() { v.cred.password.clone() } else { "\u{2022}".repeat(v.cred.password.chars().count().min(32)) };
+        let pw = if v.revealed_until.is_some() { v.cred.password.clone() } else { "\u{2022}".repeat(util::MASK_LEN) };
         lines.push(kv("Password:", pw, self.th.a4()));
         if !v.cred.url.is_empty() {
             lines.push(kv("URL:", v.cred.url.clone(), self.th.a2()));
@@ -1384,6 +1458,26 @@ impl App {
                 Span::styled(t.to_string(), self.th.a2()),
             ]));
         }
+        f.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_migrate(&self, f: &mut Frame, area: Rect) {
+        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut lines = self.banner("ELBA/UPGRADE", area.width);
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(" This vault was made by Elba 2.0 (format 1).", self.th.a1())));
+        lines.push(Line::from(Span::styled(
+            format!(" Elba will first copy it to {name}.v1.bak, then upgrade it to format 2."),
+            self.th.a1(),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(" Elba 2.0 cannot open the upgraded file.", self.th.a2())));
+        lines.push(Line::from(Span::styled(
+            " The copy still opens with your current password: delete it once you are sure.",
+            self.th.a3(),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(" [Y] upgrade      [N] cancel", self.th.a2())));
         f.render_widget(Paragraph::new(lines), area);
     }
 
@@ -1505,7 +1599,7 @@ trait DirModeExt {
 }
 impl DirModeExt for std::fs::DirBuilder {
     fn mode_0700(&mut self) -> &mut Self {
-        std::os::unix::fs::DirBuilderExt::mode(self, 0o700)
+        elba_platform::fs::DirBuilderExt::mode(self, 0o700)
     }
 }
 

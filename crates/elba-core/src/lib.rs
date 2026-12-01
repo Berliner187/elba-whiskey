@@ -20,7 +20,7 @@ pub use index::{ItemId, ItemInfo, ItemKind};
 pub use kdf::{calibrate, KdfParams};
 pub use progress::ProgressFn;
 pub use selftest::{run as selftest, Check};
-pub use vault::{CreateOptions, Vault};
+pub use vault::{CreateOptions, Migration, Vault};
 
 /// Size of one encrypted block on disk.
 pub const BLOCK_SIZE: usize = crypto::BLOCK_SIZE;

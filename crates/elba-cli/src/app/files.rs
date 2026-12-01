@@ -5,7 +5,7 @@ use elba_core::archive;
 use elba_core::session::{open_item_with, sync_back_with};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use elba_platform::fs::{OpenOptionsExt, NOFOLLOW};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -182,6 +182,7 @@ fn remove_original(p: &Path) -> io::Result<()> {
 }
 
 fn launch(path: &Path) -> bool {
+    // Windows has no secure sessions yet, so this is only reached on macOS and Linux.
     let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(cmd)
         .arg(path)
@@ -458,7 +459,7 @@ impl App {
                 archive::import_dir_with(v, &path, &name, &p.cb()).map(|_| ())
             } else {
                 (|| {
-                    let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+                    let f = fs::OpenOptions::new().read(true).custom_flags(NOFOLLOW).open(&path)?;
                     let mut r = Counting { inner: f, p, n: 0 };
                     v.put_blob(ItemKind::File, &name, &mut r).map(|_| ())
                 })()

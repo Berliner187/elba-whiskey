@@ -7,7 +7,7 @@ use crate::progress::{CbReader, CbWriter};
 use crate::{ItemId, ItemKind, ProgressFn, Vault};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use elba_platform::fs::{DirBuilderExt, OpenOptionsExt, NOFOLLOW};
 use std::path::{Component, Path};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use zeroize::Zeroizing;
@@ -113,7 +113,7 @@ fn walk(
             // O_NOFOLLOW closes the check-then-open race with a swapped symlink.
             let mut f = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(NOFOLLOW)
                 .open(e.path())?;
             if !f.metadata()?.is_file() {
                 rep.skipped += 1;

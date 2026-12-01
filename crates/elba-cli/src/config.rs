@@ -1,7 +1,7 @@
 use crate::theme::Rgb;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use elba_platform::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Non-secret preferences, stored as plain text next to the vault.
@@ -31,11 +31,7 @@ pub fn parse_hex(s: &str) -> Option<Rgb> {
 }
 
 pub fn home_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("ELBA_HOME") {
-        return PathBuf::from(p);
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".elba")
+    elba_platform::paths::data_dir()
 }
 
 impl Config {

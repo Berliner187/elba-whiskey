@@ -52,13 +52,7 @@ fn changed_blocks(a: &[u8], b: &[u8]) -> Vec<usize> {
 fn roundtrip_all_item_kinds_and_edge_sizes() {
     let (_d, p) = tmp();
     let mut v = Vault::create(&p, "pw", opts()).unwrap();
-    let cred = Credential {
-        service: "Dprofile".into(),
-        login: "kozak_dev".into(),
-        password: "s3cret".into(),
-        url: String::new(),
-        notes: String::new(),
-    };
+    let cred = Credential::new("Dprofile", "kozak_dev", "s3cret", "", "");
     let cid = v.put_inline(ItemKind::Credential, "Dprofile", &[], &cred.encode().unwrap()).unwrap();
     let nid = v.put_inline(ItemKind::Note, "todo", &["a".into()], b"# Title\n**bold** *it*").unwrap();
     let sizes = [0, 1, PAYLOAD - 1, PAYLOAD, PAYLOAD + 1, 3 * PAYLOAD + 17];
@@ -341,4 +335,56 @@ fn erase_destroys_headers_and_file() {
     // an attacker holding the old bytes can still open the old copy: erase protects this file only
     std::fs::write(&p, &copy).unwrap();
     assert!(Vault::open(&p, "pw").is_ok());
+}
+
+#[test]
+fn crash_before_wipe_is_finished_by_the_next_open() {
+    let (_d, p) = tmp();
+    let s0;
+    {
+        let v = Vault::create(&p, "pw", opts()).unwrap();
+        drop(v);
+        s0 = std::fs::read(&p).unwrap();
+    }
+    let mut v = Vault::open(&p, "pw").unwrap();
+    let d = data(3 * PAYLOAD, 4);
+    let id = v.put_file("f", &mut &d[..]).unwrap();
+    let s1 = std::fs::read(&p).unwrap();
+    let touched = changed_blocks(&s0, &s1);
+    assert!(touched.len() >= 4);
+    v.delete(id).unwrap();
+    drop(v); // no close(): the process "dies" before the wipe
+    let s2 = std::fs::read(&p).unwrap();
+    let still_old = touched
+        .iter()
+        .filter(|&&b| s1[HDR + b * BLOCK_SIZE..HDR + (b + 1) * BLOCK_SIZE] == s2[HDR + b * BLOCK_SIZE..HDR + (b + 1) * BLOCK_SIZE])
+        .count();
+    assert!(still_old >= 3, "the crash must leave the deleted blocks unwiped (found {still_old})");
+
+    let v = Vault::open(&p, "pw").unwrap(); // recovery happens here
+    assert!(v.list().is_empty());
+    let s3 = std::fs::read(&p).unwrap();
+    for b in touched {
+        let r = HDR + b * BLOCK_SIZE..HDR + (b + 1) * BLOCK_SIZE;
+        assert_ne!(s1[r.clone()], s3[r], "block {b} still holds old ciphertext after recovery");
+    }
+    v.close().unwrap();
+}
+
+#[test]
+fn clean_close_leaves_nothing_pending_and_reads_do_not_write() {
+    let (_d, p) = tmp();
+    let mut v = Vault::create(&p, "pw", opts()).unwrap();
+    let d = data(2 * PAYLOAD, 9);
+    let id = v.put_file("f", &mut &d[..]).unwrap();
+    v.delete(id).unwrap();
+    v.close().unwrap();
+    let a = std::fs::read(&p).unwrap();
+    let v = Vault::open(&p, "pw").unwrap();
+    let gen = v.generation();
+    v.close().unwrap();
+    let b = std::fs::read(&p).unwrap();
+    assert_eq!(a, b, "open+close of a clean vault must not touch the file");
+    let v = Vault::open(&p, "pw").unwrap();
+    assert_eq!(v.generation(), gen);
 }

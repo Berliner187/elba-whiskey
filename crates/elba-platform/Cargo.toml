@@ -1,0 +1,9 @@
+[package]
+name = "elba-platform"
+version = "0.1.0"
+edition = "2021"
+description = "Elba: everything that differs between operating systems"
+license = "MIT"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
