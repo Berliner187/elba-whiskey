@@ -12,6 +12,7 @@ fn main() -> iced::Result {
         .font(FONT_MEDIUM)
         .font(FONT_BOLD)
         .default_font(iced::Font::with_name("IBM Plex Mono"))
-        .window_size((1040.0, 660.0))
+        .window_size((1200.0, 720.0))
+        .centered()
         .run()
 }

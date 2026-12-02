@@ -48,6 +48,8 @@ pub enum Command {
     GetNote(ItemId),
     SaveNote { id: Option<ItemId>, title: String, text: Zeroizing<String> },
     Rename(ItemId, String),
+    /// Replace the tags of an item (see `Vault::set_tags` for the limits).
+    SetTags(ItemId, Vec<String>),
     Delete(ItemId),
     VerifyPassword(Zeroizing<String>),
     ChangePassword { old: Zeroizing<String>, new: Zeroizing<String>, kdf_ms: u32 },
@@ -322,6 +324,10 @@ impl State {
             }
             Command::Rename(id, name) => {
                 v.rename(id, name.trim())?;
+                Ok(Reply::Ok)
+            }
+            Command::SetTags(id, tags) => {
+                v.set_tags(id, &tags)?;
                 Ok(Reply::Ok)
             }
             Command::Delete(id) => {

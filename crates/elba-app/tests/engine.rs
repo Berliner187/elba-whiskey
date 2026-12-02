@@ -118,6 +118,41 @@ fn replacing_a_password_keeps_history_and_unknown_fields() {
 }
 
 #[test]
+fn history_keeps_the_last_five_each_with_a_date() {
+    let (_d, p) = vault_path();
+    let e = engine(0);
+    created(&e, &p);
+    assert_eq!(elba_core::items::HISTORY_MAX, 5);
+    let Reply::Saved(id) = call(&e, Command::SaveCredential { id: None, cred: Credential::new("S", "l", "p0", "", "") }) else {
+        panic!()
+    };
+    for i in 1..=8 {
+        let Reply::Credential(mut c) = call(&e, Command::GetCredential(id)) else { panic!() };
+        c.password = format!("p{i}");
+        call(&e, Command::SaveCredential { id: Some(id), cred: c });
+    }
+    let Reply::Credential(c) = call(&e, Command::GetCredential(id)) else { panic!() };
+    let old: Vec<&str> = c.history.iter().map(|h| h.password.as_str()).collect();
+    assert_eq!(old, ["p7", "p6", "p5", "p4", "p3"]);
+    assert!(c.history.iter().all(|h| h.replaced > 1_700_000_000), "dates are real Unix times");
+    assert!(c.history.windows(2).all(|w| w[0].replaced >= w[1].replaced), "newest first");
+}
+
+#[test]
+fn tags_are_set_through_the_engine_and_survive_a_relock() {
+    let (_d, p) = vault_path();
+    let e = engine(0);
+    created(&e, &p);
+    let Reply::Saved(id) = call(&e, Command::SaveCredential { id: None, cred: Credential::new("Mail", "l", "p", "", "") }) else {
+        panic!()
+    };
+    assert!(matches!(call(&e, Command::SetTags(id, vec!["work".into(), "\u{2605}".into()])), Reply::Ok));
+    call(&e, Command::Lock);
+    let Reply::Unlocked(info) = call(&e, Command::Unlock { path: p.clone(), password: pw("pw") }) else { panic!() };
+    assert_eq!(info.items[0].tags, ["work", "\u{2605}"]);
+}
+
+#[test]
 fn history_is_capped() {
     let (_d, p) = vault_path();
     let e = engine(0);

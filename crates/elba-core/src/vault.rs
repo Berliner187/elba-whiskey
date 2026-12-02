@@ -494,6 +494,26 @@ impl Vault {
         self.commit(idx, None, Vec::new())
     }
 
+    /// Replace an item's tags. Empty and repeated tags are dropped; at most 16 tags of at most
+    /// 32 characters each are kept.
+    pub fn set_tags(&mut self, id: ItemId, tags: &[String]) -> Result<()> {
+        let mut clean: Vec<String> = Vec::new();
+        for t in tags {
+            let t: String = t.trim().chars().take(32).collect();
+            if !t.is_empty() && !clean.contains(&t) && clean.len() < 16 {
+                clean.push(t);
+            }
+        }
+        let mut idx = self.index.clone();
+        let it = idx.items.get_mut(&id).ok_or(Error::NotFound)?;
+        if it.tags == clean {
+            return Ok(());
+        }
+        it.tags = clean;
+        it.modified = now();
+        self.commit(idx, None, Vec::new())
+    }
+
     pub fn delete(&mut self, id: ItemId) -> Result<()> {
         let mut idx = self.index.clone();
         let it = idx.items.remove(&id).ok_or(Error::NotFound)?;

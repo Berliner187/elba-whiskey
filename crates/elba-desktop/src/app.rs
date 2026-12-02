@@ -1,6 +1,12 @@
+pub mod draft;
+mod entry_view;
+
 use crate::logo;
 use crate::theme::{self, A1, A2, A3, A4, BG, BLUE, ERR, LAV, MINT};
+use draft::{Draft, DraftEdit};
 use elba_app::art;
+use elba_app::{qr, totp};
+use elba_app::entries;
 use elba_app::secret::{SecretBuf, SecretEdit};
 use crate::secret_input::secret_input;
 use elba_app::policy::{ClipGuard, Clipboard, SleepDetector};
@@ -8,13 +14,14 @@ use elba_app::{Command, Engine, EngineOptions, Event, Reply, UnlockInfo};
 use elba_core::items::Credential;
 use elba_core::{Error, ItemId, ItemInfo, ItemKind};
 use iced::widget::Id as FieldId;
-use iced::widget::{button, column, container, row, rich_text, scrollable, span, text};
+use iced::widget::{button, column, container, row, rich_text, span, text};
 use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use elba_platform::clipboard::SystemClipboard;
 use elba_platform::screen::{self, SecureInput};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 /// How long a revealed password stays on screen.
@@ -47,6 +54,16 @@ enum Kind {
 enum Copy {
     Password,
     Login,
+    History(usize),
+    /// The current one-time code.
+    Totp,
+}
+
+/// What the right-hand pane of the vault shows.
+enum Mode {
+    View,
+    Edit(Box<Draft>),
+    ConfirmDelete,
 }
 
 enum Purpose {
@@ -54,6 +71,15 @@ enum Purpose {
     Create,
     Migrate,
     Detail(ItemId),
+    /// An entry was sent to be saved; the tags go next.
+    Save { tags: Vec<String> },
+    Tags(ItemId),
+    /// Reload the list, then select this entry (if any).
+    Refresh(Option<ItemId>),
+    Delete,
+    /// Entries made from a picture: all but the last, then the last (which reloads the list).
+    ImportMore,
+    ImportLast,
     Lock,
 }
 
@@ -78,7 +104,21 @@ pub enum Message {
     FocusSecond,
     CopyPassword,
     CopyLogin,
+    CopyCode,
+    /// A file was dropped on the window.
+    FileDropped(PathBuf),
     Reveal,
+    Search(String),
+    FocusSearch,
+    NewEntry,
+    EditEntry,
+    SaveEntry,
+    CancelEdit,
+    AskDelete,
+    ConfirmDelete,
+    Draft(DraftEdit),
+    ShowHistory(usize),
+    CopyHistory(usize),
     CloseRequested(iced::window::Id),
 }
 
@@ -109,7 +149,19 @@ pub struct Elba {
     secure_input: SecureInput,
     capture_hidden: bool,
     focus_pending: bool,
+    mode: Mode,
+    search: String,
+    /// Which history row is shown in the clear, and until when.
+    hist_shown: Option<(usize, Instant)>,
+    /// When the freshly generated password stops being shown in the form.
+    shown_until: Option<Instant>,
     lock_note: Option<&'static str>,
+    /// Unix seconds; replaced in tests.
+    clock: Box<dyn Fn() -> u64>,
+    /// The answer of the thread that reads a dropped picture.
+    qr_rx: Option<mpsc::Receiver<Result<totp::Imported, totp::Error>>>,
+    /// What to say once the list has reloaded (default: "Saved.").
+    refresh_note: Option<String>,
 }
 
 /// A timer on a plain thread. (`iced::time::every` needs the tokio or smol executor, and
@@ -134,6 +186,16 @@ fn ticker(ms: u64) -> Subscription<Message> {
             }
         })
     })
+}
+
+/// Read a dropped picture (at most `qr::MAX_FILE` bytes) and look for accounts in it.
+fn read_picture(path: &Path) -> Result<totp::Imported, totp::Error> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(qr::MAX_FILE as u64 + 1).read_to_end(&mut buf))
+        .map_err(|_| totp::Error::BadImage)?;
+    qr::import_png(&buf)
 }
 
 impl Elba {
@@ -166,7 +228,14 @@ impl Elba {
             secure_input: SecureInput::new(),
             capture_hidden: false,
             focus_pending: true,
+            mode: Mode::View,
+            search: String::new(),
+            hist_shown: None,
+            shown_until: None,
             lock_note: None,
+            clock: Box::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())),
+            qr_rx: None,
+            refresh_note: None,
             busy: None,
             status: None,
             t0: now,
@@ -179,6 +248,17 @@ impl Elba {
         }
     }
 
+    /// Tests: a fixed clock for one-time codes.
+    pub fn set_clock(&mut self, f: impl Fn() -> u64 + 'static) {
+        self.clock = Box::new(f);
+    }
+
+    /// The open entry's current one-time code, if it has one.
+    pub fn detail_code(&self) -> Option<String> {
+        let t = self.detail.as_ref()?.totp.as_ref()?;
+        Some(totp::code(t, (self.clock)()))
+    }
+
     pub fn status_text(&self) -> Option<&str> {
         self.status.as_ref().map(|(t, _)| t.as_str())
     }
@@ -187,8 +267,36 @@ impl Elba {
         self.items.iter().map(|i| i.name.as_str()).collect()
     }
 
+    /// Tests: the id of the entry with this name.
+    pub fn id_of(&self, name: &str) -> Option<ItemId> {
+        self.items.iter().find(|i| i.name == name).map(|i| i.id)
+    }
+
     pub fn detail_service(&self) -> Option<&str> {
         self.detail.as_ref().map(|c| c.service.as_str())
+    }
+
+    /// Names in the list after the search filter, in display order.
+    pub fn visible_names(&self) -> Vec<&str> {
+        self.items.iter().filter(|i| entries::matches(i, &self.search)).map(|i| i.name.as_str()).collect()
+    }
+
+    /// `view`, `edit` or `confirm-delete`.
+    pub fn mode_name(&self) -> &'static str {
+        match self.mode {
+            Mode::View => "view",
+            Mode::Edit(_) => "edit",
+            Mode::ConfirmDelete => "confirm-delete",
+        }
+    }
+
+    pub fn tags_of(&self, name: &str) -> Vec<String> {
+        self.items.iter().find(|i| i.name == name).map(|i| i.tags.clone()).unwrap_or_default()
+    }
+
+    /// The open entry's earlier passwords, newest first, with the Unix time each was replaced.
+    pub fn detail_history(&self) -> Vec<(String, i64)> {
+        self.detail.as_ref().map(|c| c.history.iter().map(|h| (h.password.clone(), h.replaced)).collect()).unwrap_or_default()
     }
 
     pub fn first_item(&self) -> Option<ItemId> {
@@ -220,6 +328,7 @@ impl Elba {
     fn focus_field(&self) -> Task<Message> {
         match self.screen {
             Screen::Login | Screen::Create => iced::widget::operation::focus(FieldId::new("pw")),
+            Screen::Vault if matches!(self.mode, Mode::Edit(_)) => iced::widget::operation::focus(FieldId::new("f_service")),
             _ => Task::none(),
         }
     }
@@ -246,6 +355,25 @@ impl Elba {
         self.guard.tick(self.clip.as_mut(), now);
         if self.reveal_until.map_or(false, |t| now >= t) {
             self.reveal_until = None;
+        }
+        if self.hist_shown.map_or(false, |(_, t)| now >= t) {
+            self.hist_shown = None;
+        }
+        match self.qr_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(got)) => {
+                self.qr_rx = None;
+                self.on_picture(got);
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.qr_rx = None;
+                self.say(Kind::Err, "Could not read the picture.");
+            }
+            _ => {}
+        }
+        if let Mode::Edit(d) = &mut self.mode {
+            if d.shown.is_some() && self.shown_until.map_or(true, |t| now >= t) {
+                d.shown = None;
+            }
         }
         if self.sleep.slept(SystemTime::now(), now) && self.screen == Screen::Vault {
             self.lock_note = Some("Locked after sleep.");
@@ -281,30 +409,115 @@ impl Elba {
 
     fn copy_secret(&mut self, what: Copy) {
         let now = Instant::now();
-        let res = self.detail.as_ref().map(|c| {
-            let text = match what {
-                Copy::Password => &c.password,
-                Copy::Login => &c.login,
-            };
-            self.guard.copy(self.clip.as_mut(), text, now)
-        });
-        match res {
-            Some(Ok(())) => {
+        let unix = (self.clock)();
+        let Some(c) = self.detail.as_ref() else {
+            self.say(Kind::Info, "Select a service first.");
+            return;
+        };
+        let text: Result<Zeroizing<String>, String> = match what {
+            Copy::Password => Ok(c.password.clone()),
+            Copy::Login => Ok(c.login.clone()),
+            Copy::History(i) => c.history.get(i).map(|h| h.password.clone()).ok_or_else(|| "no such history entry".to_string()),
+            Copy::Totp => c
+                .totp
+                .as_ref()
+                .map(|t| totp::code(t, unix))
+                .ok_or_else(|| "this entry has no one-time code".to_string()),
+        }
+        .map(Zeroizing::new);
+        match text.and_then(|t| self.guard.copy(self.clip.as_mut(), &t, now)) {
+            Ok(()) => {
                 let msg = match what {
                     Copy::Password => format!("Password copied. It leaves the clipboard in {CLIP_SECS} s."),
                     Copy::Login => format!("Login copied. It leaves the clipboard in {CLIP_SECS} s."),
+                    Copy::History(_) => format!("Earlier password copied. It leaves the clipboard in {CLIP_SECS} s."),
+                    Copy::Totp => format!("Code copied. It leaves the clipboard in {CLIP_SECS} s."),
                 };
                 self.say(Kind::Ok, msg);
             }
-            Some(Err(e)) => self.say(Kind::Err, format!("Cannot copy: {e}")),
-            None => self.say(Kind::Info, "Select a service first."),
+            Err(e) => self.say(Kind::Err, format!("Cannot copy: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------------ pictures
+
+    /// A file was dropped on the window: look for QR codes in it, off the UI thread.
+    fn drop_file(&mut self, path: PathBuf) {
+        if self.screen != Screen::Vault || matches!(self.mode, Mode::ConfirmDelete) {
+            return;
+        }
+        if self.qr_rx.is_some() {
+            self.say(Kind::Info, "Still reading the previous picture.");
+            return;
+        }
+        if !path.extension().map_or(false, |e| e.eq_ignore_ascii_case("png")) {
+            self.say(Kind::Err, "Only PNG pictures are read. A screenshot (\u{2318}\u{21E7}4) is a PNG.");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.qr_rx = Some(rx);
+        self.say(Kind::Info, "Reading the picture...");
+        std::thread::spawn(move || {
+            let _ = tx.send(read_picture(&path));
+        });
+    }
+
+    fn on_picture(&mut self, got: Result<totp::Imported, totp::Error>) {
+        let got = match got {
+            Ok(g) => g,
+            Err(e) => {
+                self.say(Kind::Err, format!("Picture: {e}."));
+                return;
+            }
+        };
+        let n = got.items.len();
+        let skipped = got.skipped;
+        let left_out = if skipped > 0 { format!(" {skipped} counter-based left out.") } else { String::new() };
+        if n == 0 {
+            self.say(Kind::Err, "Nothing usable in the picture: only counter-based codes, which Elba does not support.");
+            return;
+        }
+        match &mut self.mode {
+            Mode::Edit(d) => {
+                if n == 1 {
+                    let p = got.items.into_iter().next().expect("one item");
+                    d.attach(p);
+                    self.say(Kind::Ok, "One-time code taken from the picture.");
+                } else {
+                    self.say(Kind::Err, format!("The picture holds {n} accounts. Close the form and drop it on the list to add them all."));
+                }
+            }
+            Mode::View => {
+                let plural = if n == 1 { "" } else { "s" };
+                self.refresh_note = Some(format!("Added {n} account{plural} with one-time codes.{left_out}"));
+                for (i, p) in got.items.into_iter().enumerate() {
+                    let title = if p.title().is_empty() { "One-time code".to_string() } else { p.title().to_string() };
+                    let mut c = Credential::new(&title, &p.account, "", "", "");
+                    c.totp = Some(p.totp);
+                    let why = if i + 1 == n { Purpose::ImportLast } else { Purpose::ImportMore };
+                    self.send(Command::SaveCredential { id: None, cred: c }, why);
+                }
+            }
+            Mode::ConfirmDelete => {}
         }
     }
 
     // ------------------------------------------------------------------ update
 
+    /// The user did something: keep the vault from auto-locking.
+    fn touch(&mut self) {
+        self.ensure_privacy();
+        if self.screen == Screen::Vault && self.last_touch.elapsed() > Duration::from_secs(1) {
+            self.last_touch = Instant::now();
+            self.engine.send(Command::Touch);
+        }
+    }
+
     pub fn update(&mut self, m: Message) -> Task<Message> {
         let mut task = Task::none();
+        if !matches!(m, Message::Frame(_) | Message::Poll) {
+            self.touch();
+        }
         match m {
             Message::Pw(s) => {
                 self.pw.set(&s);
@@ -329,6 +542,8 @@ impl Elba {
             Message::FocusSecond => task = iced::widget::operation::focus(FieldId::new("pw2")),
             Message::CopyPassword => self.copy_secret(Copy::Password),
             Message::CopyLogin => self.copy_secret(Copy::Login),
+            Message::CopyCode => self.copy_secret(Copy::Totp),
+            Message::FileDropped(path) => self.drop_file(path),
             Message::Reveal => {
                 self.reveal_until = if self.reveal_until.is_some() || self.detail.is_none() {
                     None
@@ -343,15 +558,71 @@ impl Elba {
                 }
             }
             Message::Activity => {
-                self.ensure_privacy();
                 if self.screen == Screen::Intro {
                     self.intro_key(false);
                 }
-                if self.screen == Screen::Vault && self.last_touch.elapsed() > Duration::from_secs(1) {
-                    self.last_touch = Instant::now();
-                    self.engine.send(Command::Touch);
+            }
+            Message::Search(q) => self.search = q,
+            Message::FocusSearch => {
+                if self.screen == Screen::Vault {
+                    self.mode = Mode::View;
+                    task = iced::widget::operation::focus(FieldId::new("search"));
                 }
             }
+            Message::NewEntry => {
+                if self.screen == Screen::Vault {
+                    self.mode = Mode::Edit(Box::new(Draft::new()));
+                    self.selected = None;
+                    self.detail = None;
+                    self.focus_pending = true;
+                }
+            }
+            Message::EditEntry => {
+                if let (Some(id), Some(c)) = (self.selected, self.detail.as_ref()) {
+                    let tags = self.items.iter().find(|i| i.id == id).map(|i| i.tags.clone()).unwrap_or_default();
+                    self.mode = Mode::Edit(Box::new(Draft::from_entry(id, c, &tags)));
+                    self.reveal_until = None;
+                    self.hist_shown = None;
+                    self.focus_pending = true;
+                }
+            }
+            Message::CancelEdit => {
+                if !matches!(self.mode, Mode::View) {
+                    self.mode = Mode::View;
+                    self.shown_until = None;
+                }
+            }
+            Message::AskDelete => {
+                if matches!(self.mode, Mode::View) && self.detail.is_some() {
+                    self.mode = Mode::ConfirmDelete;
+                }
+            }
+            Message::ConfirmDelete => {
+                if let (Mode::ConfirmDelete, Some(id)) = (&self.mode, self.selected) {
+                    self.mode = Mode::View;
+                    self.send(Command::Delete(id), Purpose::Delete);
+                }
+            }
+            Message::SaveEntry => self.save_entry(),
+            Message::Draft(e) => {
+                if let Mode::Edit(d) = &mut self.mode {
+                    let generated = matches!(e, DraftEdit::Generate);
+                    let refused = d.apply(e);
+                    if generated {
+                        self.shown_until = Some(Instant::now() + Duration::from_secs(REVEAL_SECS));
+                    }
+                    if let Some(msg) = refused {
+                        self.say(Kind::Err, msg);
+                    }
+                }
+            }
+            Message::ShowHistory(i) => {
+                self.hist_shown = match self.hist_shown {
+                    Some((n, _)) if n == i => None,
+                    _ => Some((i, Instant::now() + Duration::from_secs(REVEAL_SECS))),
+                };
+            }
+            Message::CopyHistory(i) => self.copy_secret(Copy::History(i)),
             Message::Poll => {
                 if self.screen == Screen::Intro {
                     // The blinking prompt needs a clock once the frames stop.
@@ -364,6 +635,9 @@ impl Elba {
             Message::Submit => self.submit(),
             Message::Select(id) => {
                 self.selected = Some(id);
+                self.mode = Mode::View;
+                self.hist_shown = None;
+                self.reveal_until = None;
                 self.detail = None;
                 self.send(Command::GetCredential(id), Purpose::Detail(id));
             }
@@ -405,6 +679,19 @@ impl Elba {
             task = Task::batch([task, self.focus_field()]);
         }
         task
+    }
+
+    fn save_entry(&mut self) {
+        let Mode::Edit(d) = &self.mode else { return };
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(why) = d.problem() {
+            self.say(Kind::Err, why);
+            return;
+        }
+        let (id, cred, tags) = (d.id, d.to_credential(), d.tags_to_store());
+        self.send(Command::SaveCredential { id, cred }, Purpose::Save { tags });
     }
 
     fn submit(&mut self) {
@@ -466,6 +753,10 @@ impl Elba {
         // Nothing secret may outlive the session: clipboard (if still ours), revealed text, data.
         self.guard.flush(self.clip.as_mut());
         self.reveal_until = None;
+        self.mode = Mode::View;
+        self.hist_shown = None;
+        self.shown_until = None;
+        self.search.clear();
         self.items.clear();
         self.selected = None;
         self.detail = None;
@@ -477,6 +768,7 @@ impl Elba {
 
     fn enter_vault(&mut self, info: UnlockInfo) {
         self.items = info.items.into_iter().filter(|i| i.kind == ItemKind::Credential).collect();
+        entries::order(&mut self.items);
         self.selected = None;
         self.detail = None;
         self.go(Screen::Vault);
@@ -503,6 +795,34 @@ impl Elba {
             (Purpose::Detail(id), Reply::Credential(c)) => {
                 if self.selected == Some(id) {
                     self.detail = Some(c);
+                }
+            }
+            (Purpose::Save { tags }, Reply::Saved(id)) => {
+                self.send(Command::SetTags(id, tags), Purpose::Tags(id));
+            }
+            (Purpose::Tags(id), Reply::Ok) => {
+                self.send(Command::List, Purpose::Refresh(Some(id)));
+            }
+            (Purpose::ImportMore, Reply::Saved(_)) => {}
+            (Purpose::ImportLast, Reply::Saved(id)) => {
+                self.send(Command::List, Purpose::Refresh(Some(id)));
+            }
+            (Purpose::Delete, Reply::Ok) => {
+                self.selected = None;
+                self.detail = None;
+                self.send(Command::List, Purpose::Refresh(None));
+                self.say(Kind::Ok, "Deleted.");
+            }
+            (Purpose::Refresh(select), Reply::Items(items)) => {
+                self.items = items.into_iter().filter(|i| i.kind == ItemKind::Credential).collect();
+                entries::order(&mut self.items);
+                self.mode = Mode::View;
+                if let Some(id) = select {
+                    self.selected = Some(id);
+                    self.detail = None;
+                    self.send(Command::GetCredential(id), Purpose::Detail(id));
+                    let note = self.refresh_note.take().unwrap_or_else(|| "Saved.".to_string());
+                    self.say(Kind::Ok, note);
                 }
             }
             (Purpose::Lock, _) => {
@@ -538,19 +858,29 @@ impl Elba {
                         iced::keyboard::Key::Character(c) => c.to_lowercase(),
                         _ => String::new(),
                     };
-                    if matches!(key.as_ref(), iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)) {
+                    use iced::keyboard::{key::Named, Key};
+                    if matches!(key.as_ref(), Key::Named(Named::Enter)) {
                         Some(Message::Enter)
+                    } else if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                        Some(Message::CancelEdit)
+                    } else if modifiers.command() && matches!(key.as_ref(), Key::Named(Named::Backspace | Named::Delete)) {
+                        Some(Message::AskDelete)
                     } else if modifiers.command() {
                         match (k.as_str(), modifiers.shift()) {
                             ("l", false) => Some(Message::LockNow),
+                            ("n", false) => Some(Message::NewEntry),
+                            ("f", false) => Some(Message::FocusSearch),
+                            ("s", false) => Some(Message::SaveEntry),
                             ("c", true) => Some(Message::CopyPassword),
                             ("l", true) => Some(Message::CopyLogin),
+                            ("o", true) => Some(Message::CopyCode),
                             _ => Some(Message::Activity),
                         }
                     } else {
                         Some(Message::Activity)
                     }
                 }
+                iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
                 iced::Event::Keyboard(_) | iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => {
                     Some(Message::Activity)
                 }
@@ -566,9 +896,13 @@ impl Elba {
         if animating {
             subs.push(iced::window::frames().map(Message::Frame));
         }
-        if !self.pending.is_empty() || self.busy.is_some() {
+        if !self.pending.is_empty() || self.busy.is_some() || self.qr_rx.is_some() {
             subs.push(ticker(80));
-        } else if self.reveal_until.is_some() || self.screen == Screen::Intro {
+        } else if self.reveal_until.is_some()
+            || self.screen == Screen::Intro
+            || self.hist_shown.is_some()
+            || matches!(&self.mode, Mode::Edit(d) if d.shown.is_some())
+        {
             subs.push(ticker(500));
         } else if self.screen == Screen::Vault {
             subs.push(ticker(1000));
@@ -763,91 +1097,5 @@ impl Elba {
         ]
         .spacing(8)
         .into()
-    }
-
-    fn view_vault(&self) -> Element<'_, Message> {
-        let sidebar = column![
-            self.section_label("01", "PASSWORDS"),
-            text("notes/   soon").size(14).color(theme::mix(BG, A3, 0.6)),
-            text("files/   soon").size(14).color(theme::mix(BG, A3, 0.6)),
-            container(text("")).height(Length::Fill),
-            self.action("Lock  \u{2318}L", Message::LockNow, false),
-        ]
-        .spacing(10)
-        .width(Length::Fixed(190.0))
-        .height(Length::Fill);
-
-        let mut list = column![].spacing(2);
-        for it in &self.items {
-            let selected = self.selected == Some(it.id);
-            let id = it.id;
-            list = list.push(
-                button(text(it.name.clone()).size(15).color(if selected { A4 } else { A1 }))
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .on_press(Message::Select(id))
-                    .style(move |_, status| {
-                        let hover = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: if selected { Some(BLUE.into()) } else if hover { Some(theme::surface().into()) } else { None },
-                            text_color: A4,
-                            border: Border::default(),
-                            ..Default::default()
-                        }
-                    }),
-            );
-        }
-        if self.items.is_empty() {
-            list = list.push(text("No passwords yet.").size(14).color(A3));
-        }
-        let middle = column![self.section_label("", "SERVICES"), scrollable(list).height(Length::Fill)]
-            .spacing(10)
-            .width(Length::Fixed(310.0))
-            .height(Length::Fill);
-
-        row![
-            container(sidebar).padding(20),
-            container(middle).padding([20, 10]),
-            container(self.detail_view()).padding(20).width(Length::Fill),
-        ]
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn detail_view(&self) -> Element<'_, Message> {
-        let Some(c) = &self.detail else {
-            return column![self.section_label("", "DETAILS"), text("Select a service.").size(14).color(A3)].spacing(10).into();
-        };
-        let field = |label: &'static str, value: String| -> Element<'_, Message> {
-            row![text(format!("{label:<10}")).size(15).color(A3), text(value).size(15).color(A4)].spacing(8).into()
-        };
-        let mut col = column![
-            text(c.service.clone()).size(26).color(A4),
-            container(text("")).height(Length::Fixed(6.0)),
-            field("Login", c.login.clone()),
-            field(
-                "Password",
-                if self.reveal_until.is_some() { c.password.clone() } else { "\u{2022}".repeat(8) },
-            ),
-        ]
-        .spacing(8);
-        if !c.url.is_empty() {
-            col = col.push(field("URL", c.url.clone()));
-        }
-        if !c.notes.is_empty() {
-            col = col.push(field("Notes", c.notes.clone()));
-        }
-        col = col.push(container(text("")).height(Length::Fixed(10.0)));
-        col = col.push(
-            row![
-                self.action(if self.reveal_until.is_some() { "Hide" } else { "Reveal 10 s" }, Message::Reveal, false),
-                self.action("Copy password", Message::CopyPassword, true),
-                self.action("Copy login", Message::CopyLogin, false),
-            ]
-            .spacing(10),
-        );
-        col = col.push(text("\u{2318}\u{21E7}C copy password    \u{2318}\u{21E7}L copy login").size(13).color(A3));
-        col = col.push(text(format!("What you copy leaves the clipboard after {CLIP_SECS} s.")).size(13).color(A3));
-        col.into()
     }
 }

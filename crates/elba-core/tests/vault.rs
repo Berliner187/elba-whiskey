@@ -388,3 +388,20 @@ fn clean_close_leaves_nothing_pending_and_reads_do_not_write() {
     let v = Vault::open(&p, "pw").unwrap();
     assert_eq!(v.generation(), gen);
 }
+
+#[test]
+fn tags_are_stored_cleaned_and_survive_reopen() {
+    let (_d, p) = tmp();
+    let mut v = Vault::create(&p, "pw", opts()).unwrap();
+    let id = v.put_inline(ItemKind::Credential, "Mail", &[], b"x").unwrap();
+    let many: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+    let mut tags = vec!["  work ".to_string(), "".to_string(), "work".to_string(), "\u{43f}\u{43e}\u{447}\u{442}\u{430}".to_string()];
+    tags.extend(many);
+    v.set_tags(id, &tags).unwrap();
+    let got = v.info(id).unwrap().tags;
+    assert_eq!(&got[..2], ["work", "\u{43f}\u{43e}\u{447}\u{442}\u{430}"]);
+    assert_eq!(got.len(), 16, "at most 16 tags");
+    v.close().unwrap();
+    let v = Vault::open(&p, "pw").unwrap();
+    assert_eq!(v.info(id).unwrap().tags, got);
+}

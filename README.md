@@ -56,3 +56,9 @@ numbers. It never shows keys, plaintext or real ciphertext.
 
 - `crates/elba-core` format, cryptography, storage, folders, RAM sessions (see TZ.md)
 - `crates/elba-cli` terminal interface (`elba` binary)
+
+## Third-party material
+
+Passphrases use the EFF Long Wordlist (7776 words) by the Electronic Frontier Foundation,
+CC BY 3.0 US: https://www.eff.org/dice . See `crates/elba-app/src/data/ATTRIBUTION.txt`.
+The desktop app embeds IBM Plex Mono (SIL OFL 1.1).

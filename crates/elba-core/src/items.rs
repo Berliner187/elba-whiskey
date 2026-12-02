@@ -11,7 +11,7 @@ pub const SCHEMA_CURRENT: u16 = 2;
 /// Layout written by Elba 2.0 (index format v1).
 pub const SCHEMA_V1: u16 = 1;
 /// Passwords kept in a credential's history.
-pub const HISTORY_MAX: usize = 10;
+pub const HISTORY_MAX: usize = 5;
 
 /// Time-based one-time password settings (RFC 6238).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

@@ -9,6 +9,12 @@ publish = false
 [dependencies]
 elba-core = { path = "../elba-core" }
 elba-platform = { path = "../elba-platform" }
+getrandom = "=0.2.15"
+hmac = "0.12"
+png = "0.18"
+rqrr = { version = "0.11", default-features = false }
+sha1 = "0.10"
+sha2 = "0.10"
 zeroize = "1"
 
 [dev-dependencies]

@@ -12,3 +12,4 @@ pub mod hardening;
 pub mod osstr;
 pub mod paths;
 pub mod screen;
+pub mod time;

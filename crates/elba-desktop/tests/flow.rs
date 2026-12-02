@@ -3,6 +3,7 @@
 use elba_app::EngineOptions;
 use elba_core::items::Credential;
 use elba_core::{CreateOptions, ItemKind, KdfParams, Vault};
+use elba_desktop::app::draft::{DraftEdit, GenKind};
 use elba_desktop::app::{Elba, Message, Screen};
 use elba_desktop::{theme, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR};
 use iced::{Font, Size};
@@ -49,7 +50,7 @@ fn snapshot(app: &Elba) -> Snapshot {
         default_font: Font::with_name("IBM Plex Mono"),
         ..Default::default()
     };
-    let mut sim = Simulator::with_size(settings, Size::new(1040.0, 660.0), app.view());
+    let mut sim = Simulator::with_size(settings, Size::new(1200.0, 720.0), app.view());
     sim.snapshot(&theme::theme()).unwrap()
 }
 
@@ -145,7 +146,7 @@ fn the_password_widget_takes_focus_types_cyrillic_edits_and_submits() {
     let mut app = Elba::new(make_vault(&d), opts(0));
     let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
     let msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
         sim.click(iced_test::selector::id("pw")).expect("the field is on screen");
         sim.typewrite("\u{43f}\u{430}x");
         sim.tap_key(Key::Named(Named::Backspace));
@@ -173,7 +174,7 @@ fn typing_into_the_widget_unlocks_the_vault_end_to_end() {
     let mut app = Elba::new(make_vault(&d), opts(0));
     let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
     let msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
         sim.click(iced_test::selector::id("pw")).unwrap();
         sim.typewrite("pw");
         sim.tap_key(Key::Named(Named::Enter));
@@ -190,7 +191,7 @@ fn keys_do_nothing_until_the_field_has_focus_and_shortcuts_pass_through() {
     let d = tempfile::tempdir().unwrap();
     let mut app = Elba::new(make_vault(&d), opts(0));
     let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
-    let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+    let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
     sim.typewrite("secret"); // nobody clicked the field
     assert!(sim.into_messages().next().is_none(), "an unfocused field ignores typing");
 }
@@ -439,4 +440,349 @@ fn without_a_secure_clipboard_copy_fails_loudly_instead_of_copying_insecurely() 
     settle(&mut app, |a| a.detail_service().is_some());
     let _ = app.update(Message::CopyPassword);
     assert!(app.status_text().unwrap().starts_with("Cannot copy"));
+}
+
+// ---------------------------------------------------------------- password section (4.1, 4.2)
+
+fn unlocked() -> (tempfile::TempDir, Elba, FakeClipboard) {
+    let clip = FakeClipboard::default();
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::with_clipboard(make_vault(&d), opts(0), Box::new(clip.clone()), 20);
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    (d, app, clip)
+}
+
+fn edit(app: &mut Elba, e: DraftEdit) {
+    let _ = app.update(Message::Draft(e));
+}
+
+fn type_password(app: &mut Elba, text: &str) {
+    for ch in text.chars() {
+        edit(app, DraftEdit::Password(SecretEdit::Insert(ch.to_string())));
+    }
+}
+
+/// Save the open form and wait until the list has reloaded and the entry is on screen again.
+fn save_and_wait(app: &mut Elba) {
+    let _ = app.update(Message::SaveEntry);
+    settle(app, |a| a.mode_name() == "view" && a.detail_service().is_some());
+}
+
+#[test]
+fn a_new_entry_is_saved_with_tags_favorite_and_fields_and_sorts_first() {
+    let (_d, mut app, clip) = unlocked();
+    let _ = app.update(Message::NewEntry);
+    assert_eq!(app.mode_name(), "edit");
+    edit(&mut app, DraftEdit::Service("Zeta Mail".into()));
+    edit(&mut app, DraftEdit::Login("me@zeta.test".into()));
+    type_password(&mut app, "s3cret-\u{43f}\u{430}\u{440}");
+    edit(&mut app, DraftEdit::Tags("work, #mail".into()));
+    edit(&mut app, DraftEdit::ToggleFavorite);
+    edit(&mut app, DraftEdit::AddField);
+    edit(&mut app, DraftEdit::FieldName(0, "PIN".into()));
+    edit(&mut app, DraftEdit::FieldValue(0, "4321".into()));
+    edit(&mut app, DraftEdit::FieldHidden(0));
+    shot(&app, "edit-form");
+    save_and_wait(&mut app);
+
+    assert_eq!(app.detail_service(), Some("Zeta Mail"));
+    assert_eq!(app.visible_names()[0], "Zeta Mail", "favorites come first");
+    assert_eq!(app.tags_of("Zeta Mail"), ["\u{2605}", "work", "mail"]);
+    let _ = app.update(Message::CopyPassword);
+    assert_eq!(clip.content(), "s3cret-\u{43f}\u{430}\u{440}");
+    shot(&app, "entry-detail");
+
+    // Search finds it by name and by tag, in any case.
+    let _ = app.update(Message::Search("#MAIL".into()));
+    assert_eq!(app.visible_names(), ["Zeta Mail"]);
+    let _ = app.update(Message::Search("nothing like this".into()));
+    assert!(app.visible_names().is_empty());
+    let _ = app.update(Message::Search("git".into()));
+    assert_eq!(app.visible_names(), ["GitHub"]);
+}
+
+#[test]
+fn an_entry_without_a_name_is_refused_and_the_form_stays_open() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::NewEntry);
+    let _ = app.update(Message::SaveEntry);
+    assert_eq!(app.mode_name(), "edit");
+    assert_eq!(app.status_text(), Some("The service name is required."));
+    let _ = app.update(Message::CancelEdit);
+    assert_eq!(app.mode_name(), "view");
+    assert_eq!(app.item_names().len(), 4, "nothing was added");
+}
+
+#[test]
+fn cyrillic_names_and_search_work() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("\u{411}\u{430}\u{43d}\u{43a}".into()));
+    edit(&mut app, DraftEdit::Tags("\u{444}\u{438}\u{43d}\u{430}\u{43d}\u{441}\u{44b}".into()));
+    save_and_wait(&mut app);
+    let _ = app.update(Message::Search("\u{424}\u{418}\u{41d}".into()));
+    assert_eq!(app.visible_names(), ["\u{411}\u{430}\u{43d}\u{43a}"]);
+}
+
+#[test]
+fn changing_a_password_keeps_the_last_five_with_dates_and_unchanged_saves_add_none() {
+    let (_d, mut app, clip) = unlocked();
+    let first = app.first_item().unwrap();
+    let _ = app.update(Message::Select(first));
+    settle(&mut app, |a| a.detail_service().is_some());
+    assert!(app.detail_history().is_empty());
+
+    let mut previous = "hunter2".to_string();
+    for i in 1..=7 {
+        let _ = app.update(Message::EditEntry);
+        assert_eq!(app.mode_name(), "edit");
+        edit(&mut app, DraftEdit::Password(SecretEdit::Clear));
+        let next = format!("pw{i}");
+        type_password(&mut app, &next);
+        let _ = app.update(Message::SaveEntry);
+        let prev = previous.clone();
+        settle(&mut app, |a| a.mode_name() == "view" && a.detail_history().first().map(|h| h.0.clone()) == Some(prev.clone()));
+        previous = next;
+    }
+    let h = app.detail_history();
+    assert_eq!(h.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["pw6", "pw5", "pw4", "pw3", "pw2"], "the last five, newest first");
+    assert!(h.iter().all(|e| e.1 > 1_700_000_000), "every entry has a date: {h:?}");
+    assert!(h.windows(2).all(|w| w[0].1 >= w[1].1));
+    shot(&app, "entry-history");
+
+    // Saving without touching the password adds nothing to the history.
+    let _ = app.update(Message::EditEntry);
+    edit(&mut app, DraftEdit::Login("someone-else".into()));
+    save_and_wait(&mut app);
+    assert_eq!(app.detail_history().len(), 5);
+    assert_eq!(app.detail_history()[0].0, "pw6");
+
+    // An earlier password can be copied (and leaves the clipboard like any secret).
+    let _ = app.update(Message::CopyHistory(1));
+    assert_eq!(clip.content(), "pw5");
+    assert!(app.status_text().unwrap().contains("Earlier password copied"));
+    assert!(app.clipboard_pending());
+    let _ = app.update(Message::CopyHistory(9)); // no such row: refused, nothing changes
+    assert_eq!(clip.content(), "pw5");
+}
+
+#[test]
+fn deleting_asks_first_and_can_be_cancelled() {
+    let (_d, mut app, _clip) = unlocked();
+    let first = app.first_item().unwrap();
+    let _ = app.update(Message::Select(first));
+    settle(&mut app, |a| a.detail_service().is_some());
+    let name = app.detail_service().unwrap().to_string();
+
+    let _ = app.update(Message::AskDelete);
+    assert_eq!(app.mode_name(), "confirm-delete");
+    shot(&app, "confirm-delete");
+    let _ = app.update(Message::CancelEdit);
+    assert_eq!(app.mode_name(), "view");
+    assert!(app.item_names().contains(&name.as_str()), "cancel keeps the entry");
+
+    let _ = app.update(Message::AskDelete);
+    let _ = app.update(Message::ConfirmDelete);
+    settle(&mut app, |a| !a.item_names().contains(&name.as_str()));
+    assert_eq!(app.item_names().len(), 3);
+    assert!(app.detail_service().is_none());
+    assert_eq!(app.mode_name(), "view");
+    // Asking to delete with nothing selected does nothing.
+    let _ = app.update(Message::AskDelete);
+    assert_eq!(app.mode_name(), "view");
+}
+
+#[test]
+fn the_generator_fills_the_password_and_shows_it_once() {
+    let (_d, mut app, clip) = unlocked();
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("Generated".into()));
+    edit(&mut app, DraftEdit::GenKind(GenKind::Phrase));
+    edit(&mut app, DraftEdit::GenWords(-2)); // 6 -> 4 words
+    edit(&mut app, DraftEdit::Generate);
+    shot(&app, "edit-generated-phrase");
+    save_and_wait(&mut app);
+    let _ = app.update(Message::CopyPassword);
+    let phrase = clip.content();
+    assert!(phrase.split('-').count() >= 4 && phrase.chars().all(|c| c.is_ascii_lowercase() || c == '-'), "{phrase}");
+}
+
+#[test]
+fn locking_throws_away_an_unsaved_form_and_the_search() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::Search("git".into()));
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("never saved".into()));
+    let _ = app.update(Message::LockNow);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    assert_eq!(app.mode_name(), "view");
+    assert_eq!(app.visible_names().len(), 4, "the search was cleared too");
+    assert!(!app.item_names().contains(&"never saved"));
+}
+
+#[test]
+fn shortcut_messages_do_nothing_outside_the_vault() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    assert_eq!(app.screen, Screen::Login);
+    for m in [Message::NewEntry, Message::AskDelete, Message::SaveEntry, Message::FocusSearch, Message::EditEntry] {
+        let _ = app.update(m);
+    }
+    assert_eq!(app.screen, Screen::Login);
+    assert_eq!(app.mode_name(), "view");
+}
+
+// ---------------------------------------------------------------- one-time codes (4.3)
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Base32 of the RFC 6238 test key "12345678901234567890".
+const RFC_LINK: &str = "otpauth://totp/Acme:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8";
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(format!("{}/../elba-app/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR")))
+}
+
+fn clock(app: &mut Elba, start: u64) -> Arc<AtomicU64> {
+    let t = Arc::new(AtomicU64::new(start));
+    let c = t.clone();
+    app.set_clock(move || c.load(Ordering::Relaxed));
+    t
+}
+
+fn picture_done(a: &Elba) -> bool {
+    a.status_text().map_or(false, |s| s != "Reading the picture...")
+}
+
+#[test]
+fn a_one_time_code_is_saved_shown_with_a_countdown_and_copied() {
+    let (_d, mut app, clip) = unlocked();
+    let now = clock(&mut app, 59);
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("Acme".into()));
+    edit(&mut app, DraftEdit::Totp(RFC_LINK.into()));
+    shot(&app, "edit-form-2fa");
+    save_and_wait(&mut app);
+
+    assert_eq!(app.detail_code().as_deref(), Some("94287082"), "RFC 6238, t = 59");
+    let _ = app.update(Message::CopyCode);
+    assert_eq!(clip.content(), "94287082");
+    shot(&app, "entry-detail-2fa");
+    {
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
+        assert!(sim.find("9428 7082").is_ok(), "the code is on screen, grouped");
+    }
+
+    // Thirty seconds on, the code is different; a new copy replaces the old one.
+    now.store(1_111_111_109, Ordering::Relaxed);
+    assert_eq!(app.detail_code().as_deref(), Some("07081804"));
+    let _ = app.update(Message::CopyCode);
+    assert_eq!(clip.content(), "07081804");
+    {
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
+        assert!(sim.find("0708 1804").is_ok());
+    }
+
+    // It survives locking and unlocking: the secret is in the vault, not in memory.
+    let _ = app.update(Message::LockNow);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    assert_eq!(app.detail_code(), None, "nothing about the entry stays after a lock");
+}
+
+#[test]
+fn copying_a_code_from_an_entry_without_one_says_so() {
+    let clip = FakeClipboard::default();
+    let (_d, mut app) = open_with_detail(&clip, 20);
+    let _ = app.update(Message::CopyCode);
+    assert_eq!(clip.content(), "");
+    assert!(app.status_text().unwrap().contains("no one-time code"), "{:?}", app.status_text());
+}
+
+#[test]
+fn an_unreadable_key_keeps_the_form_open_and_says_why() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("Acme".into()));
+    edit(&mut app, DraftEdit::Totp("not base32!".into()));
+    shot(&app, "edit-form-2fa-error");
+    let _ = app.update(Message::SaveEntry);
+    assert_eq!(app.mode_name(), "edit");
+    assert!(app.status_text().unwrap().contains("base32"), "{:?}", app.status_text());
+    assert!(!app.item_names().contains(&"Acme"));
+}
+
+#[test]
+fn a_dropped_picture_fills_the_form_with_the_account() {
+    let (_d, mut app, _clip) = unlocked();
+    let now = clock(&mut app, 1_700_000_000);
+    let _ = app.update(Message::NewEntry);
+    let _ = app.update(Message::FileDropped(fixture("otpauth.png")));
+    settle(&mut app, picture_done);
+    assert_eq!(app.status_text(), Some("One-time code taken from the picture."));
+    save_and_wait(&mut app);
+    assert_eq!(app.detail_service(), Some("Example"), "the name came from the picture");
+    assert_eq!(app.detail_code().as_deref(), Some("324550"));
+    let _ = now;
+}
+
+#[test]
+fn a_dropped_google_export_adds_every_account_on_the_list() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = clock(&mut app, 1_700_000_000);
+    assert_eq!(app.item_names().len(), 4);
+    let _ = app.update(Message::FileDropped(fixture("migration.png")));
+    settle(&mut app, |a| a.item_names().len() == 6 && a.detail_service().is_some());
+    let status = app.status_text().unwrap().to_string();
+    assert!(status.contains("Added 2 accounts") && status.contains("1 counter-based left out"), "{status}");
+    assert!(app.item_names().contains(&"Example") && app.item_names().contains(&"Work"));
+    // Open "Work": 8 digits, SHA-256, computed independently with Python.
+    let id = app.id_of("Work").unwrap();
+    let _ = app.update(Message::Select(id));
+    settle(&mut app, |a| a.detail_service() == Some("Work"));
+    assert_eq!(app.detail_code().as_deref(), Some("47769631"));
+}
+
+#[test]
+fn pictures_that_hold_no_account_are_refused_with_a_reason() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::FileDropped(PathBuf::from("/tmp/photo.jpg")));
+    assert!(app.status_text().unwrap().contains("Only PNG"));
+    for (file, why) in [("not_otp.png", "not a one-time-code"), ("blank.png", "no QR code")] {
+        let _ = app.update(Message::FileDropped(fixture(file)));
+        settle(&mut app, picture_done);
+        assert!(app.status_text().unwrap().contains(why), "{file}: {:?}", app.status_text());
+    }
+    let _ = app.update(Message::FileDropped(PathBuf::from("/nonexistent/x.png")));
+    settle(&mut app, picture_done);
+    assert!(app.status_text().unwrap().starts_with("Picture:"), "{:?}", app.status_text());
+    assert_eq!(app.item_names().len(), 4, "nothing was added");
+}
+
+#[test]
+fn a_drop_on_the_locked_window_is_ignored() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let _ = app.update(Message::FileDropped(fixture("otpauth.png")));
+    assert_eq!(app.screen, Screen::Login);
+    assert_ne!(app.status_text(), Some("Reading the picture..."));
+}
+
+#[test]
+fn a_one_time_code_can_be_removed_again() {
+    let (_d, mut app, _clip) = unlocked();
+    let _ = clock(&mut app, 59);
+    let _ = app.update(Message::NewEntry);
+    edit(&mut app, DraftEdit::Service("Acme".into()));
+    edit(&mut app, DraftEdit::Totp(RFC_LINK.into()));
+    save_and_wait(&mut app);
+    assert!(app.detail_code().is_some());
+    let _ = app.update(Message::EditEntry);
+    edit(&mut app, DraftEdit::TotpRemove);
+    save_and_wait(&mut app);
+    assert_eq!(app.detail_code(), None);
 }
