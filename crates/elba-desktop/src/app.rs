@@ -1,11 +1,14 @@
 use crate::logo;
 use crate::theme::{self, A1, A2, A3, A4, BG, BLUE, ERR, LAV, MINT};
+use elba_app::art;
+use elba_app::secret::{SecretBuf, SecretEdit};
+use crate::secret_input::secret_input;
 use elba_app::policy::{ClipGuard, Clipboard, SleepDetector};
 use elba_app::{Command, Engine, EngineOptions, Event, Reply, UnlockInfo};
 use elba_core::items::Credential;
 use elba_core::{Error, ItemId, ItemInfo, ItemKind};
 use iced::widget::Id as FieldId;
-use iced::widget::{button, column, container, row, rich_text, scrollable, span, text, text_input};
+use iced::widget::{button, column, container, row, rich_text, scrollable, span, text};
 use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,19 +17,19 @@ use elba_platform::screen::{self, SecureInput};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
-/// The mask is a fixed-width window onto the typed text: past this many characters the
-/// field only scrolls, so the length of a long password never shows.
 /// How long a revealed password stays on screen.
 const REVEAL_SECS: u64 = 10;
 /// How long a copied secret stays on the clipboard.
 const CLIP_SECS: u32 = 20;
-const MASK_CHARS: f32 = 12.0;
 const CHAR_W: f32 = 9.6; // IBM Plex Mono advance at size 16
 const LABEL_W: f32 = 17.0 * CHAR_W + 6.0;
-const FIELD_W: f32 = MASK_CHARS * CHAR_W + 20.0;
+/// Room for the eight mask bullets, the caret and the padding.
+const FIELD_W: f32 = (crate::secret_input::MASK_BULLETS as f32 + 2.0) * CHAR_W + 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
+    /// First start only: HELLO, the logo, the four SAY lines.
+    Intro,
     Login,
     Create,
     Migrate,
@@ -56,8 +59,12 @@ enum Purpose {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Replaces the whole field (tests; not what the keyboard sends).
     Pw(String),
     Pw2(String),
+    /// One edit from the password widget.
+    PwEdit(SecretEdit),
+    Pw2Edit(SecretEdit),
     Submit,
     Frame(Instant),
     Poll,
@@ -66,6 +73,8 @@ pub enum Message {
     MigrateYes,
     MigrateNo,
     Activity,
+    /// The Enter key (also counts as activity).
+    Enter,
     FocusSecond,
     CopyPassword,
     CopyLogin,
@@ -77,8 +86,8 @@ pub struct Elba {
     engine: Engine,
     path: PathBuf,
     pub screen: Screen,
-    pw: String,
-    pw2: String,
+    pw: SecretBuf,
+    pw2: SecretBuf,
     /// Kept only between sending `Unlock` and its answer, in case the vault turns out to
     /// need the format upgrade (then the user confirms and we must send the password again).
     migrate_pw: Option<Zeroizing<String>>,
@@ -95,6 +104,8 @@ pub struct Elba {
     guard: ClipGuard,
     reveal_until: Option<Instant>,
     sleep: SleepDetector,
+    /// Asks the OS whether the screen is locked (replaced in tests).
+    session_locked: Box<dyn Fn() -> bool>,
     secure_input: SecureInput,
     capture_hidden: bool,
     focus_pending: bool,
@@ -139,18 +150,19 @@ impl Elba {
     /// The clipboard is injected so tests can watch what would be copied and cleared.
     pub fn with_clipboard(path: PathBuf, opts: EngineOptions, clip: Box<dyn Clipboard>, clip_secs: u32) -> Elba {
         let now = Instant::now();
-        let screen = if path.exists() { Screen::Login } else { Screen::Create };
+        let screen = if path.exists() { Screen::Login } else { Screen::Intro };
         Elba {
             engine: Engine::spawn(opts),
             path,
             screen,
-            pw: String::new(),
-            pw2: String::new(),
+            pw: SecretBuf::new(),
+            pw2: SecretBuf::new(),
             migrate_pw: None,
             clip,
             guard: ClipGuard::new(clip_secs),
             reveal_until: None,
             sleep: SleepDetector::new(SystemTime::now(), now),
+            session_locked: Box::new(screen::session_locked),
             secure_input: SecureInput::new(),
             capture_hidden: false,
             focus_pending: true,
@@ -238,6 +250,32 @@ impl Elba {
         if self.sleep.slept(SystemTime::now(), now) && self.screen == Screen::Vault {
             self.lock_note = Some("Locked after sleep.");
             self.send(Command::Lock, Purpose::Lock);
+        } else if self.screen == Screen::Vault && (self.session_locked)() && !self.pending.values().any(|p| matches!(p, Purpose::Lock)) {
+            // S19: the screen was locked (or another user switched in) while the vault was open.
+            self.lock_note = Some("Locked with the screen.");
+            self.send(Command::Lock, Purpose::Lock);
+        }
+    }
+
+    /// Tests: stand-in for the operating system's "screen is locked" answer.
+    pub fn set_session_probe(&mut self, probe: impl Fn() -> bool + 'static) {
+        self.session_locked = Box::new(probe);
+    }
+
+    pub fn intro_running(&self) -> bool {
+        self.screen == Screen::Intro && self.anim_t() < art::intro_total()
+    }
+
+    /// Any key (or click) skips the animation; Enter on the finished intro goes on to the
+    /// create-vault screen, which then shows the logo already settled.
+    fn intro_key(&mut self, enter: bool) {
+        if self.intro_running() {
+            let total = Duration::from_secs_f32(art::intro_total() + 0.01);
+            self.t0 = self.now.checked_sub(total).unwrap_or(self.t0);
+        } else if enter {
+            self.go(Screen::Create);
+            let settled = Duration::from_secs_f32(art::SETTLE_SECS + 0.01);
+            self.t0 = self.now.checked_sub(settled).unwrap_or(self.t0);
         }
     }
 
@@ -268,8 +306,22 @@ impl Elba {
     pub fn update(&mut self, m: Message) -> Task<Message> {
         let mut task = Task::none();
         match m {
-            Message::Pw(s) => self.pw = s,
-            Message::Pw2(s) => self.pw2 = s,
+            Message::Pw(s) => {
+                self.pw.set(&s);
+            }
+            Message::Pw2(s) => {
+                self.pw2.set(&s);
+            }
+            Message::PwEdit(e) => {
+                if !self.pw.apply(e) {
+                    self.say(Kind::Err, "That does not fit: a password is at most 256 bytes.");
+                }
+            }
+            Message::Pw2Edit(e) => {
+                if !self.pw2.apply(e) {
+                    self.say(Kind::Err, "That does not fit: a password is at most 256 bytes.");
+                }
+            }
             Message::Frame(t) => {
                 self.now = t;
                 self.ensure_privacy();
@@ -284,14 +336,27 @@ impl Elba {
                     Some(Instant::now() + Duration::from_secs(REVEAL_SECS))
                 };
             }
+            Message::Enter => {
+                match self.screen {
+                    Screen::Intro => self.intro_key(true),
+                    _ => return self.update(Message::Activity),
+                }
+            }
             Message::Activity => {
                 self.ensure_privacy();
+                if self.screen == Screen::Intro {
+                    self.intro_key(false);
+                }
                 if self.screen == Screen::Vault && self.last_touch.elapsed() > Duration::from_secs(1) {
                     self.last_touch = Instant::now();
                     self.engine.send(Command::Touch);
                 }
             }
             Message::Poll => {
+                if self.screen == Screen::Intro {
+                    // The blinking prompt needs a clock once the frames stop.
+                    self.now = self.now.max(Instant::now());
+                }
                 self.tick();
                 self.ensure_privacy();
                 self.drain();
@@ -352,7 +417,7 @@ impl Elba {
                     self.say(Kind::Err, "Enter your master password.");
                     return;
                 }
-                let pw = Zeroizing::new(std::mem::take(&mut self.pw));
+                let pw = self.pw.take();
                 self.migrate_pw = Some(Zeroizing::new(pw.to_string()));
                 self.busy = Some("Unlocking...");
                 let path = self.path.clone();
@@ -361,11 +426,11 @@ impl Elba {
             Screen::Create => {
                 if self.pw.is_empty() {
                     self.say(Kind::Err, "Choose a master password.");
-                } else if self.pw != self.pw2 {
+                } else if self.pw.as_str() != self.pw2.as_str() {
                     self.say(Kind::Err, "The two passwords differ.");
                     self.pw2.clear();
                 } else {
-                    let pw = Zeroizing::new(std::mem::take(&mut self.pw));
+                    let pw = self.pw.take();
                     self.pw2.clear();
                     self.busy = Some("Deriving the key. This takes about a second...");
                     let path = self.path.clone();
@@ -473,7 +538,9 @@ impl Elba {
                         iced::keyboard::Key::Character(c) => c.to_lowercase(),
                         _ => String::new(),
                     };
-                    if modifiers.command() {
+                    if matches!(key.as_ref(), iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)) {
+                        Some(Message::Enter)
+                    } else if modifiers.command() {
                         match (k.as_str(), modifiers.shift()) {
                             ("l", false) => Some(Message::LockNow),
                             ("c", true) => Some(Message::CopyPassword),
@@ -491,12 +558,17 @@ impl Elba {
             }),
             iced::window::close_requests().map(Message::CloseRequested),
         ];
-        if self.screen != Screen::Vault && !logo::is_done(self.anim_t()) {
+        let animating = match self.screen {
+            Screen::Vault => false,
+            Screen::Intro => self.intro_running(),
+            _ => !logo::is_done(self.anim_t()),
+        };
+        if animating {
             subs.push(iced::window::frames().map(Message::Frame));
         }
         if !self.pending.is_empty() || self.busy.is_some() {
             subs.push(ticker(80));
-        } else if self.reveal_until.is_some() {
+        } else if self.reveal_until.is_some() || self.screen == Screen::Intro {
             subs.push(ticker(500));
         } else if self.screen == Screen::Vault {
             subs.push(ticker(1000));
@@ -508,6 +580,7 @@ impl Elba {
 
     pub fn view(&self) -> Element<'_, Message> {
         let body: Element<Message> = match self.screen {
+            Screen::Intro => self.view_intro(),
             Screen::Login => self.view_login(),
             Screen::Create => self.view_create(),
             Screen::Migrate => self.view_migrate(),
@@ -540,7 +613,10 @@ impl Elba {
     }
 
     fn logo_view(&self) -> Element<'_, Message> {
-        let frame = logo::frame(self.anim_t());
+        self.art_view(logo::frame(self.anim_t()))
+    }
+
+    fn art_view(&self, frame: Vec<Vec<logo::Cell>>) -> Element<'_, Message> {
         let mut rows = column![].spacing(0);
         for line in frame {
             let mut spans: Vec<iced::widget::text::Span<'_, (), iced::Font>> = Vec::new();
@@ -564,29 +640,14 @@ impl Elba {
     fn masked_field<'a>(
         &'a self,
         label: &'a str,
-        value: &'a str,
+        filled: bool,
         id: &'static str,
-        on_input: fn(String) -> Message,
+        on_edit: fn(SecretEdit) -> Message,
         on_submit: Message,
         label_w: Option<f32>,
     ) -> Element<'a, Message> {
-        let input = text_input("", value)
-            .id(FieldId::new(id))
-            .on_input(on_input)
-            .on_submit(on_submit)
-            .secure(true)
-            .size(16)
-            .padding([6, 8])
-            .width(Length::Fixed(FIELD_W))
-            .style(|_, _| text_input::Style {
-                // No frame: the prompt and the caret say where to type, as in a terminal.
-                background: Color::TRANSPARENT.into(),
-                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 0.0.into() },
-                icon: A3,
-                placeholder: A3,
-                value: A4,
-                selection: BLUE,
-            });
+        // No frame: the prompt and the caret say where to type, as in a terminal.
+        let input = secret_input(filled, on_edit).id(FieldId::new(id)).on_submit(on_submit).width(Length::Fixed(FIELD_W));
         row![container(text(label).size(16).color(A1)).width(label_w.map_or(Length::Shrink, Length::Fixed)), input]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -597,13 +658,41 @@ impl Elba {
         container(inner).width(Length::Fill).height(Length::Fill).center_x(Length::Fill).center_y(Length::Fill).into()
     }
 
+    /// First start: HELLO, a pause, the ELBA logo, then the four lines typed under it.
+    fn view_intro(&self) -> Element<'_, Message> {
+        let t = self.anim_t();
+        let frame = if t < art::HELLO_SECS { logo::hello_frame(t) } else { logo::frame(t - art::HELLO_SECS) };
+        let say_t = t - art::HELLO_SECS - art::SWEEP_SECS;
+        // Every row always exists, so the picture does not jump while the lines appear.
+        let mut lines = column![].spacing(8);
+        for (i, (vis, active)) in art::say_progress(say_t.max(0.0)).into_iter().enumerate() {
+            let started = say_t > 0.0 && (vis > 0 || active);
+            let shown: String = if started { art::SAY[i].chars().take(vis).collect() } else { String::new() };
+            let prefix = if started { art::SAY_PREFIX } else { "" };
+            lines = lines.push(row![text(prefix).size(14).color(A1), text(shown).size(14).color(A3)]);
+        }
+        let done = !self.intro_running();
+        let blink_on = (self.anim_t() * 2.0) as u32 % 2 == 0;
+        let prompt = if done && blink_on { " Proceed...  (Enter)" } else { "" };
+        let col = column![
+            self.art_view(frame),
+            text("").size(10),
+            container(lines).width(Length::Fixed(540.0)),
+            text("").size(6),
+            container(text(prompt).size(14).color(A4)).width(Length::Fixed(540.0)),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center);
+        self.centered(col.into())
+    }
+
     fn view_login(&self) -> Element<'_, Message> {
         let col = column![
             self.logo_view(),
             text("").size(10),
             text("Your data is kept confidential through Elba.").size(14).color(A3),
             text("").size(10),
-            self.masked_field("ELBA/LOGIN ~E", &self.pw, "pw", Message::Pw, Message::Submit, None),
+            self.masked_field("ELBA/LOGIN ~E", !self.pw.is_empty(), "pw", Message::PwEdit, Message::Submit, None),
         ]
         .spacing(6)
         .align_x(Alignment::Center);
@@ -618,8 +707,8 @@ impl Elba {
                 .size(14)
                 .color(A3),
             text("").size(10),
-            self.masked_field("Master password:", &self.pw, "pw", Message::Pw, Message::FocusSecond, Some(LABEL_W)),
-            self.masked_field("Repeat password:", &self.pw2, "pw2", Message::Pw2, Message::Submit, Some(LABEL_W)),
+            self.masked_field("Master password:", !self.pw.is_empty(), "pw", Message::PwEdit, Message::FocusSecond, Some(LABEL_W)),
+            self.masked_field("Repeat password:", !self.pw2.is_empty(), "pw2", Message::Pw2Edit, Message::Submit, Some(LABEL_W)),
         ]
         .spacing(8)
         .align_x(Alignment::Center);

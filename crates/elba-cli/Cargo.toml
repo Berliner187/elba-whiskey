@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 elba-core = { path = "../elba-core" }
+elba-app = { path = "../elba-app" }
 ratatui = { version = "=0.28.1", default-features = false, features = ["crossterm"] }
 crossterm = "=0.28.1"
 getrandom = "=0.2.15"

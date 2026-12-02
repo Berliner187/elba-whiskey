@@ -21,7 +21,7 @@ elba-app = { path = "../elba-app" }
 elba-platform = { path = "../elba-platform" }
 zeroize = "1"
 # Software renderer (tiny-skia): fewer dependencies, no GPU driver in the attack surface.
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "advanced"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 iced = { version = "0.14", default-features = false, features = ["x11"] }

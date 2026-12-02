@@ -80,14 +80,24 @@ fn add(app: &mut App, service: &str, login: &str, pw: &str) {
 }
 
 #[test]
-fn first_run_types_the_four_lines_in_order_under_the_logo() {
+fn first_run_says_hello_then_pauses_then_shows_the_logo_and_four_lines() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = new_app(&dir);
     assert_eq!(app.screen, Screen::Intro);
     advance(&mut app, 0.2);
     let early = render(&app);
-    assert!(!early.contains("EEEEEEEEEEEEEE"), "laser has not reached the letters yet");
     assert!(early.contains('\u{b7}'), "ghost dots are visible before the sweep");
+    assert!(!early.contains("HH       HH"), "laser has not reached the letters yet");
+    // HELLO is drawn and held; ELBA is not there yet.
+    advance(&mut app, anim::SWEEP_SECS + 0.3 - 0.2);
+    let hello = render(&app);
+    assert!(hello.contains("HH       HH") && hello.contains("HHHHHHHHHHH") && hello.contains("LLLLLLLLLLL"), "{hello}");
+    assert!(!hello.contains("EEEEEEEEEEEEEE") && !hello.contains("Proceed"));
+    // After the pause HELLO is gone and ELBA starts to appear.
+    advance(&mut app, anim::HELLO_SECS + 0.2 - (anim::SWEEP_SECS + 0.3));
+    let gap = render(&app);
+    assert!(!gap.contains("HH       HH") && !gap.contains("OO       OO"), "HELLO is wiped: {gap}");
+    assert!(!gap.contains("EEEEEEEEEEEEEE"), "ELBA letters not drawn yet");
     advance(&mut app, anim::SWEEP_SECS);
     let mid = render(&app);
     assert!(mid.contains("EEEEEEEEEEEEEE") && mid.contains("LLLLLLLLLLLLLLL"));
@@ -97,15 +107,30 @@ fn first_run_types_the_four_lines_in_order_under_the_logo() {
     let pos: Vec<usize> = anim::SAY.iter().map(|l| end.find(l).unwrap_or_else(|| panic!("missing: {l}\n{end}"))).collect();
     assert!(pos.windows(2).all(|w| w[0] < w[1]), "lines out of order");
     assert!(end.contains("ELBA/SAY ~E") && end.contains("Proceed..."));
+    assert!(!end.contains("HH       HH"), "HELLO does not come back");
 }
 
 #[test]
 fn text_is_typed_character_by_character() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = new_app(&dir);
-    advance(&mut app, anim::SWEEP_SECS + 0.55 + 0.3);
+    advance(&mut app, anim::HELLO_SECS + anim::SWEEP_SECS + 0.55 + 0.3);
     let r = render(&app);
     assert!(r.contains("Your da") && !r.contains("Your data is kept confidential through Elba."), "{r}");
+}
+
+#[test]
+fn hello_is_only_for_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = new_app(&dir);
+    advance(&mut first, anim::SWEEP_SECS + 0.3);
+    assert!(render(&first).contains("HH       HH"));
+    // With a vault on disk the app goes straight to the login: no HELLO, no intro.
+    drop(created(&dir));
+    let mut app = new_app(&dir);
+    advance(&mut app, anim::SWEEP_SECS);
+    assert_eq!(app.screen, Screen::Login);
+    assert!(!render(&app).contains("HH       HH"));
 }
 
 #[test]

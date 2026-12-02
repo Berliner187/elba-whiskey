@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod logo;
+pub mod secret_input;
 pub mod theme;
 
 pub const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");

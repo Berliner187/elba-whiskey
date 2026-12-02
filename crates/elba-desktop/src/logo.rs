@@ -1,61 +1,48 @@
-//! The ELBA logo, character for character from the terminal version, with the laser sweep.
+//! The ELBA logo and the HELLO greeting. The artwork and the laser maths are shared with the
+//! terminal version (`elba_app::art`); this file only chooses colours.
 use crate::theme::{mix, A3, A4, BG, MINT};
+use elba_app::art::{self, Tone};
 use iced::Color;
 
-pub const LOGO: [&str; 11] = [
-    "EEEEEEEEEEEEEE    LL                 BBBBBBBBBB           AAAAAAAAAAAAA ",
-    "                  LL                          BB         AA           AA",
-    "                  LL                           BB                       ",
-    "                  LL                          BB                        ",
-    "EEEEEEEEEEEEEE    LL                 BBBBBBBBBB          AAAAAAAAAAAAAAA",
-    "                  LL                 BB       BB         AA           AA",
-    "                  LL                 BB        BB        AA           AA",
-    "                  LL                 BB          BB      AA           AA",
-    "                  LL                 BB           BB     AA           AA",
-    "                  LL                 BB          BB      AA           AA",
-    "EEEEEEEEEEEEEE    LLLLLLLLLLLLLLL    BBBBBBBBBBBB        AA           AA",
-];
-
-pub const SWEEP_SECS: f32 = 1.8;
+pub use elba_app::art::{HELLO_SECS, LOGO, SWEEP_SECS};
 
 /// One cell: the character to draw and its colour.
 pub type Cell = (char, Color);
 
-/// Logo at `t` seconds. Letters are lit in reading order by a laser head; unlit cells are
-/// faint dots, lit cells cool from white to mint. At `t >= SWEEP_SECS + 1.0` it is final.
-pub fn frame(t: f32) -> Vec<Vec<Cell>> {
-    let total: usize = LOGO.iter().map(|l| l.chars().filter(|c| *c != ' ').count()).sum();
-    let p = ((t - 0.25).max(0.0) / (SWEEP_SECS - 0.25) * (total as f32 + 40.0)).max(0.0);
+fn paint(frame: Vec<Vec<art::Cell>>) -> Vec<Vec<Cell>> {
     let ghost = mix(A3, BG, 0.55);
-    let mut n = 0usize;
-    LOGO.iter()
+    frame
+        .into_iter()
         .map(|row| {
-            row.chars()
-                .map(|ch| {
-                    if ch == ' ' {
-                        return (' ', BG);
-                    }
-                    let age = p - n as f32;
-                    n += 1;
-                    if age < 0.0 {
-                        if t > 0.12 { ('\u{b7}', ghost) } else { (' ', BG) }
-                    } else if age < 1.5 {
-                        ('\u{2588}', A4)
-                    } else if age < 6.0 {
-                        (ch, A4)
-                    } else if age < 40.0 {
-                        (ch, mix(A4, MINT, (age - 6.0) / 34.0))
-                    } else {
-                        (ch, MINT)
-                    }
+            row.into_iter()
+                .map(|c| {
+                    let col = match c.tone {
+                        Tone::Blank => BG,
+                        Tone::Ghost => ghost,
+                        Tone::Head | Tone::White => A4,
+                        Tone::Cool(k) => mix(A4, MINT, k),
+                        Tone::Accent => MINT,
+                    };
+                    (c.ch, col)
                 })
                 .collect()
         })
         .collect()
 }
 
+/// Logo at `t` seconds. Letters are lit in reading order by a laser head; unlit cells are
+/// faint dots, lit cells cool from white to mint. At `t >= SWEEP_SECS + 1.0` it is final.
+pub fn frame(t: f32) -> Vec<Vec<Cell>> {
+    paint(art::logo(t))
+}
+
+/// HELLO at `t` seconds since the first-start intro began: drawn, held, then wiped away.
+pub fn hello_frame(t: f32) -> Vec<Vec<Cell>> {
+    paint(art::hello(t))
+}
+
 pub fn is_done(t: f32) -> bool {
-    t >= SWEEP_SECS + 1.0
+    art::logo_done(t)
 }
 
 #[cfg(test)]
@@ -75,5 +62,12 @@ mod tests {
     fn first_frame_shows_no_letters() {
         let all: String = text(&frame(0.0)).concat();
         assert!(!all.contains(['E', 'L', 'B', 'A']));
+    }
+
+    #[test]
+    fn hello_has_the_same_height_as_the_logo() {
+        assert_eq!(hello_frame(SWEEP_SECS).len(), LOGO.len());
+        assert!(text(&hello_frame(SWEEP_SECS)).concat().contains('H'));
+        assert!(text(&hello_frame(HELLO_SECS)).concat().trim().is_empty());
     }
 }

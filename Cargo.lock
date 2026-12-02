@@ -624,6 +624,7 @@ name = "elba-cli"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "elba-app",
  "elba-core",
  "elba-platform",
  "getrandom 0.2.15",

@@ -392,7 +392,7 @@ impl App {
 
     fn key_intro(&mut self, k: KeyEvent) {
         let t = self.now - self.screen_t0;
-        let total = anim::SWEEP_SECS + anim::say_total();
+        let total = elba_app::art::intro_total();
         if t < total {
             self.screen_t0 = self.now - total - 0.01; // skip to the end
         } else if k.code == KeyCode::Enter {
@@ -1226,7 +1226,10 @@ impl App {
     }
 
     fn draw_intro(&self, f: &mut Frame, area: Rect) {
-        let t = self.now - self.screen_t0;
+        // First HELLO, then (after a pause) the ELBA logo and the four lines under it.
+        let t_all = self.now - self.screen_t0;
+        let hello = t_all < anim::HELLO_SECS;
+        let t = (t_all - anim::HELLO_SECS).max(0.0);
         let say_t = t - anim::SWEEP_SECS;
         let mut lines: Vec<Line<'static>> = Vec::new();
         for (i, (vis, active)) in anim::say_progress(say_t.max(0.0)).into_iter().enumerate() {
@@ -1244,7 +1247,7 @@ impl App {
                 lines.push(Line::from(""));
             }
         }
-        if t >= anim::SWEEP_SECS + anim::say_total() {
+        if t_all >= elba_app::art::intro_total() {
             lines.push(Line::from(Span::styled(
                 if self.blink() { " Proceed...  (Enter)" } else { " Proceed...         " },
                 self.th.a4(),
@@ -1259,7 +1262,8 @@ impl App {
             Constraint::Min(0),
         ])
         .split(area);
-        f.render_widget(Paragraph::new(anim::logo_lines(t, &self.th)).alignment(Alignment::Center), chunks[1]);
+        let art = if hello { anim::hello_lines(t_all, &self.th) } else { anim::logo_lines(t, &self.th) };
+        f.render_widget(Paragraph::new(art).alignment(Alignment::Center), chunks[1]);
         let left = area.width.saturating_sub(anim::SAY_PREFIX.len() as u16 + 46) / 2;
         let r = Rect::new(chunks[3].x + left, chunks[3].y, chunks[3].width.saturating_sub(left), chunks[3].height);
         f.render_widget(Paragraph::new(lines), r);
@@ -1576,7 +1580,7 @@ impl App {
                 Screen::Login => " Enter: unlock   Ctrl-C: quit",
                 Screen::Resources => " Type a number + Enter, or a command letter. Ctrl-L: lock   Ctrl-C: quit",
                 Screen::Intro => {
-                    if self.now - self.screen_t0 >= anim::SWEEP_SECS + anim::say_total() {
+                    if self.now - self.screen_t0 >= elba_app::art::intro_total() {
                         " Enter: proceed"
                     } else {
                         " Press any key to skip"

@@ -7,6 +7,8 @@ use elba_desktop::app::{Elba, Message, Screen};
 use elba_desktop::{theme, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR};
 use iced::{Font, Size};
 use iced_test::simulator::{Simulator, Snapshot};
+use elba_app::secret::SecretEdit;
+use iced::keyboard::{key::Named, Key};
 use elba_app::policy::Clipboard;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -71,13 +73,18 @@ fn first_start_creates_a_vault_then_locks_and_unlocks() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("new").join("vault.elba");
     let mut app = Elba::new(path.clone(), opts(0));
-    assert_eq!(app.screen, Screen::Create);
+    assert_eq!(app.screen, Screen::Intro, "no vault yet: the first-start intro comes first");
+    let _ = app.update(Message::Enter); // first key skips the animation
     let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
+    assert_eq!(app.screen, Screen::Intro);
+    let _ = app.update(Message::Enter); // second proceeds
+    assert_eq!(app.screen, Screen::Create);
     shot(&app, "create");
 
     // mismatch is refused and nothing is written
     type_pw(&mut app, "correct horse");
     let _ = app.update(Message::Pw2("correct hors".into()));
+    shot(&app, "create-typed"); // the mask is eight dots, however long the password is
     let _ = app.update(Message::Submit);
     assert_eq!(app.screen, Screen::Create);
     assert_eq!(app.status_text(), Some("The two passwords differ."));
@@ -94,6 +101,128 @@ fn first_start_creates_a_vault_then_locks_and_unlocks() {
     type_pw(&mut app, "correct horse");
     let _ = app.update(Message::Submit);
     settle(&mut app, |a| a.screen == Screen::Vault);
+}
+
+#[test]
+fn first_start_intro_says_hello_then_the_logo_then_the_four_lines() {
+    use elba_app::art;
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(d.path().join("vault.elba"), opts(0));
+    let t0 = Instant::now();
+    let at = |secs: f32| Message::Frame(t0 + Duration::from_secs_f32(secs));
+    assert_eq!(app.screen, Screen::Intro);
+    assert!(app.intro_running());
+
+    let _ = app.update(at(art::SWEEP_SECS + 0.3));
+    shot(&app, "intro-1-hello");
+    let _ = app.update(at(art::HELLO_SECS + 0.5));
+    shot(&app, "intro-2-logo-drawing");
+    let _ = app.update(at(art::HELLO_SECS + art::SWEEP_SECS + 1.6));
+    shot(&app, "intro-3-lines-typing");
+    assert!(app.intro_running());
+    let _ = app.update(at(art::intro_total() + 0.1));
+    assert!(!app.intro_running());
+    shot(&app, "intro-4-proceed");
+
+    // A stray click or letter does not leave the finished intro; only Enter does.
+    let _ = app.update(Message::Activity);
+    assert_eq!(app.screen, Screen::Intro);
+    let _ = app.update(Message::Enter);
+    assert_eq!(app.screen, Screen::Create);
+}
+
+fn sim_settings() -> iced::Settings {
+    iced::Settings {
+        fonts: vec![Cow::Borrowed(FONT_REGULAR), Cow::Borrowed(FONT_MEDIUM), Cow::Borrowed(FONT_BOLD)],
+        default_font: Font::with_name("IBM Plex Mono"),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_password_widget_takes_focus_types_cyrillic_edits_and_submits() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+        sim.click(iced_test::selector::id("pw")).expect("the field is on screen");
+        sim.typewrite("\u{43f}\u{430}x");
+        sim.tap_key(Key::Named(Named::Backspace));
+        sim.typewrite("w");
+        sim.tap_key(Key::Named(Named::Enter));
+        sim.into_messages().collect()
+    };
+    let edits: Vec<&SecretEdit> = msgs.iter().filter_map(|m| if let Message::PwEdit(e) = m { Some(e) } else { None }).collect();
+    assert_eq!(
+        edits,
+        [
+            &SecretEdit::Insert("\u{43f}".into()),
+            &SecretEdit::Insert("\u{430}".into()),
+            &SecretEdit::Insert("x".into()),
+            &SecretEdit::Backspace,
+            &SecretEdit::Insert("w".into()),
+        ]
+    );
+    assert!(msgs.iter().any(|m| matches!(m, Message::Submit)), "Enter in the field submits");
+}
+
+#[test]
+fn typing_into_the_widget_unlocks_the_vault_end_to_end() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+        sim.click(iced_test::selector::id("pw")).unwrap();
+        sim.typewrite("pw");
+        sim.tap_key(Key::Named(Named::Enter));
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    settle(&mut app, |a| a.screen == Screen::Vault);
+}
+
+#[test]
+fn keys_do_nothing_until_the_field_has_focus_and_shortcuts_pass_through() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
+    let mut sim = Simulator::with_size(sim_settings(), Size::new(1040.0, 660.0), app.view());
+    sim.typewrite("secret"); // nobody clicked the field
+    assert!(sim.into_messages().next().is_none(), "an unfocused field ignores typing");
+}
+
+#[test]
+fn locking_the_screen_locks_the_open_vault_and_wipes_the_session() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let locked = Arc::new(AtomicBool::new(false));
+    let flag = locked.clone();
+    app.set_session_probe(move || flag.load(Ordering::SeqCst));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    for _ in 0..3 {
+        let _ = app.update(Message::Poll);
+    }
+    assert_eq!(app.screen, Screen::Vault, "an unlocked screen leaves the vault alone");
+
+    locked.store(true, Ordering::SeqCst);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    assert_eq!(app.status_text(), Some("Locked with the screen."));
+    assert!(app.item_names().is_empty(), "nothing stays in memory after the lock");
+}
+
+#[test]
+fn an_existing_vault_skips_the_intro() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Elba::new(make_vault(&d), opts(0));
+    assert_eq!(app.screen, Screen::Login);
+    assert!(!app.intro_running());
 }
 
 #[test]
