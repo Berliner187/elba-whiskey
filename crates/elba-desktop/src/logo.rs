@@ -1,6 +1,6 @@
 //! The ELBA logo and the HELLO greeting. The artwork and the laser maths are shared with the
 //! terminal version (`elba_app::art`); this file only chooses colours.
-use crate::theme::{mix, A3, A4, BG, MINT};
+use crate::theme::{mix, a3, a4, bg, mint};
 use elba_app::art::{self, Tone};
 use iced::Color;
 
@@ -10,18 +10,18 @@ pub use elba_app::art::{HELLO_SECS, LOGO, SWEEP_SECS};
 pub type Cell = (char, Color);
 
 fn paint(frame: Vec<Vec<art::Cell>>) -> Vec<Vec<Cell>> {
-    let ghost = mix(A3, BG, 0.55);
+    let ghost = mix(a3(), bg(), 0.55);
     frame
         .into_iter()
         .map(|row| {
             row.into_iter()
                 .map(|c| {
                     let col = match c.tone {
-                        Tone::Blank => BG,
+                        Tone::Blank => bg(),
                         Tone::Ghost => ghost,
-                        Tone::Head | Tone::White => A4,
-                        Tone::Cool(k) => mix(A4, MINT, k),
-                        Tone::Accent => MINT,
+                        Tone::Head | Tone::White => a4(),
+                        Tone::Cool(k) => mix(a4(), mint(), k),
+                        Tone::Accent => mint(),
                     };
                     (c.ch, col)
                 })

@@ -1,49 +1,41 @@
 //! Drawing of the password section: list, details, history, the edit form, delete confirmation.
 use super::draft::{Draft, DraftEdit, GenKind, GenSet};
-use super::{Elba, Message, Mode, CLIP_SECS};
+use super::{Elba, Message, Mode, Section, CLIP_SECS};
 use crate::secret_input::secret_input;
-use crate::theme::{self, A1, A3, A4, BG, BLUE, ERR, LAV, MINT};
+use crate::theme::{self, a1, a3, a4, bg, blue, err, lav, mint};
 use elba_app::entries;
 use elba_app::totp;
 use elba_core::items::{Credential, HISTORY_MAX};
 use iced::widget::Id as FieldId;
-use iced::widget::{button, column, container, row, scrollable, text, text_editor, text_input};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_editor, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
 
 const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 const LABEL_W: f32 = 96.0;
+/// Label and value together in the details, so the Copy buttons line up in one column.
+const VALUE_W: f32 = 300.0;
 /// Keep in step with `HISTORY_MAX` (a test checks it).
 const HISTORY_TITLE: &str = "PASSWORD HISTORY  last 5";
 
 fn dim() -> Color {
-    theme::mix(BG, A3, 0.6)
+    theme::mix(bg(), a3(), 0.6)
 }
 
 fn input_style(status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
         background: theme::surface().into(),
-        border: Border { color: if focused { BLUE } else { theme::line() }, width: 1.0, radius: 0.0.into() },
-        icon: A3,
+        border: Border { color: if focused { blue() } else { theme::line() }, width: 1.0, radius: 0.0.into() },
+        icon: a3(),
         placeholder: dim(),
-        value: A4,
-        selection: BLUE,
+        value: a4(),
+        selection: blue(),
     }
 }
 
 impl Elba {
     pub(super) fn view_vault(&self) -> Element<'_, Message> {
-        let sidebar = column![
-            self.section_label("01", "PASSWORDS"),
-            text("notes/   soon").size(14).color(dim()),
-            text("files/   soon").size(14).color(dim()),
-            container(text("")).height(Length::Fill),
-            self.action("New entry  \u{2318}N", Message::NewEntry, true),
-            self.action("Lock  \u{2318}L", Message::LockNow, false),
-        ]
-        .spacing(10)
-        .width(Length::Fixed(176.0))
-        .height(Length::Fill);
+        let sidebar = self.sidebar();
 
         let search = text_input("Search  \u{2318}F", &self.search)
             .id(FieldId::new("search"))
@@ -54,19 +46,30 @@ impl Elba {
 
         let mut list = column![].spacing(2);
         let mut shown = 0;
-        for it in self.items.iter().filter(|i| entries::matches(i, &self.search)) {
+        for it in self.items.iter().filter(|i| i.kind == elba_core::ItemKind::Credential && entries::matches(i, &self.search)) {
             shown += 1;
             let selected = self.selected == Some(it.id);
             let id = it.id;
             let fav = entries::is_favorite(&it.tags);
             let tags = entries::user_tags(&it.tags).iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
-            let name_color = if selected { A4 } else { A1 };
+            let name_color = if selected { a4() } else { a1() };
             let mut label = column![row![
-                text(if fav { "\u{2605} " } else { "  " }).size(15).color(if selected { A4 } else { MINT }),
+                text(if fav { "\u{2605} " } else { "  " }).size(15).color(if selected { a4() } else { mint() }),
                 text(it.name.clone()).size(15).color(name_color)
             ]];
-            if !tags.is_empty() {
-                label = label.push(text(format!("  {tags}")).size(12).color(if selected { theme::mix(BLUE, A4, 0.6) } else { A3 }));
+            let date = match self.settings.sort {
+                elba_app::settings::Sort::Name => String::new(),
+                elba_app::settings::Sort::Changed => elba_platform::time::local(it.modified).format().chars().take(10).collect(),
+                elba_app::settings::Sort::Created => elba_platform::time::local(it.created).format().chars().take(10).collect(),
+            };
+            let sub = match (date.is_empty(), tags.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => date,
+                (true, false) => tags,
+                (false, false) => format!("{date}  {tags}"),
+            };
+            if !sub.is_empty() {
+                label = label.push(text(format!("  {sub}")).size(12).color(if selected { theme::mix(blue(), a4(), 0.6) } else { a3() }));
             }
             list = list.push(
                 button(label)
@@ -76,28 +79,45 @@ impl Elba {
                     .style(move |_, status| {
                         let hover = matches!(status, button::Status::Hovered);
                         button::Style {
-                            background: if selected { Some(BLUE.into()) } else if hover { Some(theme::surface().into()) } else { None },
-                            text_color: A4,
+                            background: if selected { Some(blue().into()) } else if hover { Some(theme::surface().into()) } else { None },
+                            text_color: a4(),
                             border: Border::default(),
                             ..Default::default()
                         }
                     }),
             );
         }
-        if self.items.is_empty() {
-            list = list.push(text("No passwords yet. \u{2318}N adds one.").size(14).color(A3));
+        if !self.items.iter().any(|i| i.kind == elba_core::ItemKind::Credential) {
+            list = list.push(text("No passwords yet. \u{2318}N adds one.").size(14).color(a3()));
         } else if shown == 0 {
-            list = list.push(text("Nothing matches.").size(14).color(A3));
+            list = list.push(text("Nothing matches.").size(14).color(a3()));
         }
-        let middle = column![self.section_label("", "SERVICES"), search, scrollable(list).height(Length::Fill)]
+        let sorted = text(format!("sorted by {}   \u{2318}K: sort", self.settings.sort.name())).size(12).color(a3());
+        let middle = column![self.section_label("", "SERVICES"), search, sorted, scrollable(list).height(Length::Fill)]
             .spacing(10)
             .width(Length::Fixed(310.0))
             .height(Length::Fill);
 
-        let right: Element<Message> = match &self.mode {
+        let right: Element<Message> = if self.section == Section::Notes {
+            self.notes_pane()
+        } else if self.section == Section::Files {
+            self.files_pane()
+        } else if self.section == Section::Audit {
+            self.audit_pane()
+        } else if self.wizard.is_some() || self.import_rx.is_some() {
+            self.import_view()
+        } else {
+            match &self.mode {
             Mode::View => self.detail_view(),
             Mode::Edit(d) => self.edit_view(d),
             Mode::ConfirmDelete => self.confirm_delete_view(),
+            }
+        };
+        let middle: Element<Message> = match self.section {
+            Section::Notes => self.notes_middle(),
+            Section::Files => self.files_middle(),
+            Section::Audit => self.audit_middle(),
+            Section::Passwords => middle.into(),
         };
         row![
             container(sidebar).padding(20),
@@ -111,16 +131,16 @@ impl Elba {
     fn confirm_delete_view(&self) -> Element<'_, Message> {
         let name = self.detail.as_ref().map(|c| c.service.clone()).unwrap_or_default();
         column![
-            text("ELBA/DELETE").size(18).color(ERR),
-            text(format!("Delete \u{ab}{name}\u{bb}?")).size(20).color(A4),
-            text("The entry and its password history are removed from the vault. This cannot be undone.").size(14).color(A3),
+            text("ELBA/DELETE").size(18).color(err()),
+            text(format!("Delete \u{ab}{name}\u{bb}?")).size(20).color(a4()),
+            text("The entry and its password history are removed from the vault. This cannot be undone.").size(14).color(a3()),
             row![
-                button(text("Delete").size(15).color(A4)).padding([8, 20]).on_press(Message::ConfirmDelete).style(|_, status| {
+                button(text("Delete").size(15).color(a4())).padding([8, 20]).on_press(Message::ConfirmDelete).style(|_, status| {
                     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                     button::Style {
-                        background: Some(if hover { theme::mix(ERR, A4, 0.12) } else { ERR }.into()),
-                        text_color: A4,
-                        border: Border { color: ERR, width: 1.0, radius: 0.0.into() },
+                        background: Some(if hover { theme::mix(err(), a4(), 0.12) } else { err() }.into()),
+                        text_color: a4(),
+                        border: Border { color: err(), width: 1.0, radius: 0.0.into() },
                         ..Default::default()
                     }
                 }),
@@ -132,16 +152,16 @@ impl Elba {
         .into()
     }
 
-    fn chip<'a>(&self, label: &'a str, on: bool, msg: Message) -> Element<'a, Message> {
-        button(text(label).size(13).color(A4))
-            .padding([4, 10])
+    pub(super) fn chip<'a>(&self, label: impl iced::widget::text::IntoFragment<'a>, on: bool, msg: Message) -> Element<'a, Message> {
+        button(text(label).size(13).color(a4()))
+            .padding([6, 10])
             .on_press(msg)
             .style(move |_, status| {
                 let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
-                    background: if on { Some(BLUE.into()) } else if hover { Some(theme::surface().into()) } else { None },
-                    text_color: A4,
-                    border: Border { color: if on { BLUE } else { theme::line() }, width: 1.0, radius: 0.0.into() },
+                    background: if on { Some(blue().into()) } else if hover { Some(theme::surface().into()) } else { None },
+                    text_color: a4(),
+                    border: Border { color: if on { blue() } else { theme::line() }, width: 1.0, radius: 0.0.into() },
                     ..Default::default()
                 }
             })
@@ -150,11 +170,11 @@ impl Elba {
 
     pub(super) fn detail_view(&self) -> Element<'_, Message> {
         let Some(c) = &self.detail else {
-            return column![self.section_label("", "DETAILS"), text("Select a service.").size(14).color(A3)].spacing(10).into();
+            return column![self.section_label("", "DETAILS"), text("Select a service.").size(14).color(a3())].spacing(10).into();
         };
         let revealed = self.reveal_until.is_some();
         let field = |label: &str, value: String| -> Element<'_, Message> {
-            row![text(format!("{label:<10}")).size(15).color(A3), text(value).size(15).color(A4)].spacing(8).into()
+            row![text(format!("{label:<10}")).size(15).color(a3()), text(value).size(15).color(a4())].spacing(8).into()
         };
         let tags = self
             .selected
@@ -164,19 +184,30 @@ impl Elba {
         let fav = c.favorite;
         let mut col = column![
             row![
-                text(if fav { "\u{2605} " } else { "" }).size(26).color(MINT),
-                text(c.service.clone()).size(26).color(A4)
+                text(if fav { "\u{2605} " } else { "" }).size(26).color(mint()),
+                text(c.service.clone()).size(26).color(a4())
             ],
             container(text("")).height(Length::Fixed(6.0)),
-            field("Login", c.login.clone()),
-            field("Password", if revealed { c.password.clone() } else { MASK.to_string() }),
+            self.with_chips(field("Login", c.login.clone()), vec![self.chip("Copy", false, Message::CopyLogin)]),
+            self.with_chips(
+                field("Password", if revealed { c.password.clone() } else { MASK.to_string() }),
+                vec![
+                    self.chip(if revealed { "Hide" } else { "Show 10 s" }, revealed, Message::Reveal),
+                    self.chip("Copy", false, Message::CopyPassword),
+                ],
+            ),
         ]
         .spacing(8);
         if !c.url.is_empty() {
-            col = col.push(field("URL", c.url.clone()));
+            let url = mouse_area(field("URL", c.url.clone())).on_press(Message::OpenUrl).interaction(iced::mouse::Interaction::Pointer);
+            col = col.push(url);
         }
         if !tags.is_empty() {
             col = col.push(field("Tags", tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")));
+        }
+        if let Some(it) = self.selected.and_then(|id| self.items.iter().find(|i| i.id == id)) {
+            col = col.push(field("Created", elba_platform::time::local(it.created).format()));
+            col = col.push(field("Changed", elba_platform::time::local(it.modified).format()));
         }
         for f in &c.fields {
             let v = if f.hidden && !revealed { MASK.to_string() } else { f.value.clone() };
@@ -191,18 +222,7 @@ impl Elba {
         }
         col = col.push(container(text("")).height(Length::Fixed(10.0)));
         col = col.push(
-            row![
-                self.action(if revealed { "Hide" } else { "Reveal 10 s" }, Message::Reveal, false),
-                self.action("Copy password", Message::CopyPassword, true),
-                self.action("Copy login", Message::CopyLogin, false),
-            ]
-            .spacing(10),
-        );
-        if c.totp.is_some() {
-            col = col.push(self.action("Copy code  \u{2318}\u{21E7}O", Message::CopyCode, true));
-        }
-        col = col.push(
-            row![self.action("Edit", Message::EditEntry, false), self.action("Delete  \u{2318}\u{232b}", Message::AskDelete, false)]
+            row![self.action("Edit", Message::EditEntry, true), self.action("Delete  \u{2318}\u{232b}", Message::AskDelete, false)]
                 .spacing(10),
         );
         col = col.push(
@@ -212,12 +232,21 @@ impl Elba {
                 "\u{2318}\u{21E7}C copy password    \u{2318}\u{21E7}L copy login"
             })
             .size(13)
-            .color(A3),
+            .color(a3()),
         );
-        col = col.push(text(format!("What you copy leaves the clipboard after {CLIP_SECS} s.")).size(13).color(A3));
+        col = col.push(text(format!("What you copy leaves the clipboard after {CLIP_SECS} s.")).size(13).color(a3()));
         col = col.push(container(text("")).height(Length::Fixed(6.0)));
         col = col.push(self.history_view(c));
         scrollable(container(col).padding(iced::Padding { right: 18.0, ..Default::default() })).into()
+    }
+
+    /// A value row with small action buttons after it.
+    fn with_chips<'a>(&self, value: Element<'a, Message>, chips: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+        let mut r = row![container(value).width(Length::Fixed(VALUE_W))].spacing(12).align_y(Alignment::Center);
+        for c in chips {
+            r = r.push(c);
+        }
+        r.into()
     }
 
     /// "2FA  123 456  23 s" and a bar that runs down with the seconds.
@@ -230,32 +259,32 @@ impl Elba {
         let on = ((left * BAR + period - 1) / period).min(BAR) as usize;
         let urgent = left <= 5;
         let bar = format!("{}{}", "\u{2588}".repeat(on), "\u{2591}".repeat(BAR as usize - on));
-        column![
+        let lines = column![
             row![
-                text(format!("{:<10}", "2FA")).size(15).color(A3),
-                text(code).size(24).color(if urgent { ERR } else { MINT }),
-                text(format!("  {left} s")).size(14).color(if urgent { ERR } else { A3 }),
+                text(format!("{:<10}", "2FA")).size(15).color(a3()),
+                text(code).size(24).color(if urgent { err() } else { mint() }),
+                text(format!("  {left} s")).size(14).color(if urgent { err() } else { a3() }),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![text(format!("{:<10}", "")).size(15), text(bar).size(12).color(if urgent { ERR } else { theme::mix(BG, MINT, 0.5) })].spacing(8),
+            row![text(format!("{:<10}", "")).size(15), text(bar).size(12).color(if urgent { err() } else { theme::mix(bg(), mint(), 0.5) })].spacing(8),
         ]
-        .spacing(2)
-        .into()
+        .spacing(2);
+        self.with_chips(lines.into(), vec![self.chip("Copy", false, Message::CopyCode)])
     }
 
     fn history_view<'a>(&'a self, c: &'a Credential) -> Element<'a, Message> {
         let mut col = column![self.section_label("", HISTORY_TITLE)].spacing(6);
         if c.history.is_empty() {
-            col = col.push(text("No earlier passwords. When this one changes, the old one is kept here.").size(13).color(A3));
+            col = col.push(text("No earlier passwords. When this one changes, the old one is kept here.").size(13).color(a3()));
         }
         for (i, h) in c.history.iter().enumerate().take(HISTORY_MAX) {
             let shown = matches!(self.hist_shown, Some((n, until)) if n == i && until > std::time::Instant::now());
             let when = elba_platform::time::local(h.replaced).format();
             col = col.push(
                 row![
-                    text(when).size(13).color(A3),
-                    container(text(if shown { h.password.clone() } else { MASK.to_string() }).size(14).color(A4)).width(Length::Fill),
+                    text(when).size(13).color(a3()),
+                    container(text(if shown { h.password.clone() } else { MASK.to_string() }).size(14).color(a4())).width(Length::Fill),
                     self.chip(if shown { "Hide" } else { "Show" }, false, Message::ShowHistory(i)),
                     self.chip("Copy", false, Message::CopyHistory(i)),
                 ]
@@ -267,9 +296,16 @@ impl Elba {
     }
 
     fn form_row<'a>(&self, label: &'a str, input: Element<'a, Message>) -> Element<'a, Message> {
-        row![container(text(label).size(15).color(A1)).width(Length::Fixed(LABEL_W)), input]
+        row![container(text(label).size(15).color(a1())).width(Length::Fixed(LABEL_W)), input]
             .spacing(12)
             .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn form_row_top<'a>(&self, label: &'a str, input: Element<'a, Message>) -> Element<'a, Message> {
+        row![container(text(label).size(15).color(a1())).width(Length::Fixed(LABEL_W)).padding([8, 0]), input]
+            .spacing(12)
+            .align_y(Alignment::Start)
             .into()
     }
 
@@ -302,12 +338,12 @@ impl Elba {
             top = top.push(self.chip("remove", false, Message::Draft(DraftEdit::TotpRemove)));
         }
         let note: Element<'a, Message> = match d.totp_check() {
-            Some(Ok(p)) => text(format!("\u{2713} {} {}", p.issuer, p.account).trim_end().to_string()).size(12).color(MINT).into(),
-            Some(Err(e)) => text(e).size(12).color(ERR).into(),
-            None if d.totp_new.is_some() => text("\u{2713} taken from the picture").size(12).color(MINT).into(),
-            None if stored => text("\u{2713} set. Paste a new key to replace it.").size(12).color(MINT).into(),
-            None if d.totp_remove => text("Will be removed when you save.").size(12).color(A3).into(),
-            None => text("Or drop a QR screenshot (PNG) on this window.").size(12).color(A3).into(),
+            Some(Ok(p)) => text(format!("\u{2713} {} {}", p.issuer, p.account).trim_end().to_string()).size(12).color(mint()).into(),
+            Some(Err(e)) => text(e).size(12).color(err()).into(),
+            None if d.totp_new.is_some() => text("\u{2713} taken from the picture").size(12).color(mint()).into(),
+            None if stored => text("\u{2713} set. Paste a new key to replace it.").size(12).color(mint()).into(),
+            None if d.totp_remove => text("Will be removed when you save.").size(12).color(a3()).into(),
+            None => text("Or drop a QR screenshot (PNG) on this window.").size(12).color(a3()).into(),
         };
         column![top, note].spacing(4).width(Length::Fill).into()
     }
@@ -319,8 +355,9 @@ impl Elba {
         let password = row![
             secret_input(!d.password.is_empty(), |e| Message::Draft(DraftEdit::Password(e)))
                 .id(FieldId::new("f_pw"))
+                .framed("type, or press Generate")
                 .on_submit(Message::SaveEntry)
-                .width(Length::Fixed(180.0)),
+                .width(Length::Fill),
             self.action("Generate", Message::Draft(DraftEdit::Generate), true),
         ]
         .spacing(12)
@@ -339,7 +376,7 @@ impl Elba {
             GenKind::Password => {
                 gen_row = gen_row
                     .push(self.chip("\u{2212}", false, Message::Draft(DraftEdit::GenLen(-1))))
-                    .push(text(format!("{} chars", g.len)).size(13).color(A1))
+                    .push(text(format!("{} chars", g.len)).size(13).color(a1()))
                     .push(self.chip("+", false, Message::Draft(DraftEdit::GenLen(1))));
                 gen_row2 = gen_row2
                     .push(self.chip("a-z", g.cs.lower, Message::Draft(DraftEdit::GenSet(GenSet::Lower))))
@@ -350,26 +387,26 @@ impl Elba {
             GenKind::Phrase => {
                 gen_row = gen_row
                     .push(self.chip("\u{2212}", false, Message::Draft(DraftEdit::GenWords(-1))))
-                    .push(text(format!("{} words", g.words)).size(13).color(A1))
+                    .push(text(format!("{} words", g.words)).size(13).color(a1()))
                     .push(self.chip("+", false, Message::Draft(DraftEdit::GenWords(1))));
                 gen_row2 = gen_row2.push(self.chip("Capitalize", g.capitalize, Message::Draft(DraftEdit::GenCapitalize)));
             }
         }
-        gen_row2 = gen_row2.push(text(format!("\u{2248} {:.0} bits", g.bits())).size(13).color(A3));
+        gen_row2 = gen_row2.push(text(format!("\u{2248} {:.0} bits", g.bits())).size(13).color(a3()));
 
         let mut form = column![
-            text(title).size(18).color(LAV),
+            text(title).size(18).color(lav()),
             self.form_row("Service", self.line_input("GitHub", &d.service, "f_service", DraftEdit::Service)),
             self.form_row("Login", self.line_input("name or e-mail", &d.login, "f_login", DraftEdit::Login)),
             self.form_row("Password", password.into()),
-            self.form_row("", gen_row.into()),
+            self.form_row("Generator", gen_row.into()),
             self.form_row("", gen_row2.into()),
         ]
         .spacing(10);
         if let Some(p) = &d.shown {
             form = form.push(self.form_row(
                 "",
-                row![text(p.as_str()).size(15).color(MINT), text("  shown for 10 s").size(12).color(A3)].into(),
+                row![text(p.as_str()).size(15).color(mint()), text("  shown for 10 s").size(12).color(a3())].into(),
             ));
         }
         form = form
@@ -379,8 +416,8 @@ impl Elba {
                 "Favorite",
                 self.chip(if d.favorite { "\u{2605} on" } else { "\u{2606} off" }, d.favorite, Message::Draft(DraftEdit::ToggleFavorite)),
             ))
-            .push(self.form_row("2FA", self.totp_box(d)))
-            .push(self.form_row(
+            .push(self.form_row_top("2FA", self.totp_box(d)))
+            .push(self.form_row_top(
                 "Notes",
                 text_editor(&d.notes)
                     .on_action(|a| Message::Draft(DraftEdit::Notes(a)))
@@ -391,10 +428,10 @@ impl Elba {
                         let focused = matches!(status, text_editor::Status::Focused { .. });
                         text_editor::Style {
                             background: theme::surface().into(),
-                            border: Border { color: if focused { BLUE } else { theme::line() }, width: 1.0, radius: 0.0.into() },
+                            border: Border { color: if focused { blue() } else { theme::line() }, width: 1.0, radius: 0.0.into() },
                             placeholder: dim(),
-                            value: A4,
-                            selection: BLUE,
+                            value: a4(),
+                            selection: blue(),
                         }
                     })
                     .into(),
@@ -415,7 +452,7 @@ impl Elba {
                 .style(|_, status| input_style(status));
             form = form.push(
                 row![
-                    container(text(if i == 0 { "Fields" } else { "" }).size(15).color(A1)).width(Length::Fixed(LABEL_W)),
+                    container(text(if i == 0 { "Fields" } else { "" }).size(15).color(a1())).width(Length::Fixed(LABEL_W)),
                     name,
                     value,
                     self.chip("hide", f.hidden, Message::Draft(DraftEdit::FieldHidden(i))),
@@ -434,7 +471,7 @@ impl Elba {
         form = form.push(
             text("A changed password moves to the history (the last 5 are kept). Hidden fields are masked in the details.")
                 .size(12)
-                .color(A3),
+                .color(a3()),
         );
         // Room on the right for the scroll bar.
         scrollable(container(form).padding(iced::Padding { right: 18.0, ..Default::default() })).into()

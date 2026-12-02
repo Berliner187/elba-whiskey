@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod logo;
+pub mod md_highlight;
 pub mod secret_input;
 pub mod theme;
 

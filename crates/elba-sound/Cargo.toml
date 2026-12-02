@@ -1,0 +1,10 @@
+[package]
+name = "elba-sound"
+version = "0.1.0"
+edition = "2021"
+description = "Elba sounds: low, synthesized in memory, never stored"
+license = "MIT"
+publish = false
+rust-version = "1.88"
+
+[dependencies]

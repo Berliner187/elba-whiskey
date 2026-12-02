@@ -450,6 +450,53 @@ impl Vault {
         Ok(id)
     }
 
+    /// Add many inline items in ONE commit: all of them appear, or none does. For imports.
+    pub fn put_inline_many(&mut self, kind: ItemKind, items: &[(String, Vec<String>, Zeroizing<Vec<u8>>)]) -> Result<Vec<ItemId>> {
+        let dated: Vec<_> = items.iter().map(|(n, t, d)| (n.clone(), t.clone(), d.clone(), None)).collect();
+        self.put_inline_many_at(kind, &dated)
+    }
+
+    /// Like `put_inline_many`, with the creation and modification time (Unix seconds) the
+    /// entry had in the place it was imported from. A time that makes no sense (before 1970,
+    /// modified before created, or in the future) is replaced by the time of the import.
+    pub fn put_inline_many_at(&mut self, kind: ItemKind, items: &[(String, Vec<String>, Zeroizing<Vec<u8>>, Option<(i64, i64)>)]) -> Result<Vec<ItemId>> {
+        if matches!(kind, ItemKind::File | ItemKind::Folder) {
+            return Err(Error::InvalidParams("use put_file / put_blob for files and folders"));
+        }
+        let mut idx = self.index.clone();
+        let mut ids = Vec::with_capacity(items.len());
+        let t = now();
+        for (name, tags, data, times) in items {
+            if data.len() > MAX_INLINE {
+                return Err(Error::TooLarge);
+            }
+            let (created, modified) = match *times {
+                Some((c, m)) if c > 0 && m >= c && m <= t + 86_400 => (c, m),
+                _ => (t, t),
+            };
+            let id = new_id()?;
+            idx.items.insert(
+                id,
+                Item {
+                    kind,
+                    name: name.clone(),
+                    tags: tags.clone(),
+                    created,
+                    modified,
+                    version: 1,
+                    schema: SCHEMA_CURRENT,
+                    body: Body::Inline(data.to_vec()),
+                },
+            );
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        self.commit(idx, None, Vec::new())?;
+        Ok(ids)
+    }
+
     pub fn get_inline(&self, id: ItemId) -> Result<Zeroizing<Vec<u8>>> {
         match self.index.items.get(&id).ok_or(Error::NotFound)?.body {
             Body::Inline(ref v) => Ok(Zeroizing::new(v.clone())),

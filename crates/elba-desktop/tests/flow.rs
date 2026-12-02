@@ -105,7 +105,7 @@ fn first_start_creates_a_vault_then_locks_and_unlocks() {
 }
 
 #[test]
-fn first_start_intro_says_hello_then_the_logo_then_the_four_lines() {
+fn first_start_intro_runs_the_self_test_then_hello_then_the_logo_then_the_four_lines() {
     use elba_app::art;
     let d = tempfile::tempdir().unwrap();
     let mut app = Elba::new(d.path().join("vault.elba"), opts(0));
@@ -114,11 +114,14 @@ fn first_start_intro_says_hello_then_the_logo_then_the_four_lines() {
     assert_eq!(app.screen, Screen::Intro);
     assert!(app.intro_running());
 
-    let _ = app.update(at(art::SWEEP_SECS + 0.3));
+    let _ = app.update(at(art::POST_SECS * 0.5));
+    shot(&app, "intro-0-post");
+    let p = art::POST_SECS;
+    let _ = app.update(at(p + art::SWEEP_SECS + 0.3));
     shot(&app, "intro-1-hello");
-    let _ = app.update(at(art::HELLO_SECS + 0.5));
+    let _ = app.update(at(p + art::HELLO_SECS + 0.5));
     shot(&app, "intro-2-logo-drawing");
-    let _ = app.update(at(art::HELLO_SECS + art::SWEEP_SECS + 1.6));
+    let _ = app.update(at(p + art::HELLO_SECS + art::SWEEP_SECS + 1.6));
     shot(&app, "intro-3-lines-typing");
     assert!(app.intro_running());
     let _ = app.update(at(art::intro_total() + 0.1));
@@ -751,7 +754,7 @@ fn a_dropped_google_export_adds_every_account_on_the_list() {
 fn pictures_that_hold_no_account_are_refused_with_a_reason() {
     let (_d, mut app, _clip) = unlocked();
     let _ = app.update(Message::FileDropped(PathBuf::from("/tmp/photo.jpg")));
-    assert!(app.status_text().unwrap().contains("Only PNG"));
+    assert!(app.status_text().unwrap().contains("Drop a PNG"));
     for (file, why) in [("not_otp.png", "not a one-time-code"), ("blank.png", "no QR code")] {
         let _ = app.update(Message::FileDropped(fixture(file)));
         settle(&mut app, picture_done);
@@ -785,4 +788,814 @@ fn a_one_time_code_can_be_removed_again() {
     edit(&mut app, DraftEdit::TotpRemove);
     save_and_wait(&mut app);
     assert_eq!(app.detail_code(), None);
+}
+
+// ---------------------------------------------------------------- notes (stage 5)
+
+use elba_desktop::app::Section;
+use iced::widget::text_editor::{Action, Edit};
+
+fn type_note(app: &mut Elba, text: &str) {
+    for c in text.chars() {
+        let _ = app.update(if c == '\n' { Message::NoteEnter } else { Message::NoteEdit(Action::Edit(Edit::Insert(c))) });
+    }
+}
+
+fn in_notes() -> (tempfile::TempDir, Elba) {
+    let (d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::Section(Section::Notes));
+    assert_eq!(app.section(), Section::Notes);
+    (d, app)
+}
+
+fn saved(app: &mut Elba) {
+    settle(app, |a| a.note_is_saved());
+    // The list reload that follows a save.
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = app.update(Message::Poll);
+    }
+}
+
+fn relock(app: &mut Elba) {
+    let _ = app.update(Message::LockNow);
+    settle(app, |a| a.screen == Screen::Login);
+    type_pw(app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(app, |a| a.screen == Screen::Vault);
+}
+
+fn open_note(app: &mut Elba, title: &str) {
+    let _ = app.update(Message::Section(Section::Notes));
+    let id = app.id_of_note(title).unwrap_or_else(|| panic!("no note {title:?}: {:?}", app.visible_notes()));
+    let _ = app.update(Message::Select(id));
+    settle(app, |a| a.note_text().is_some());
+}
+
+#[test]
+fn a_note_saves_itself_and_comes_back_after_a_lock() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "# Trip plan\nbuy tickets\n- milk\neggs"); // Enter added the second bullet
+    assert!(!app.note_is_saved(), "typing marks the note as changed");
+    saved(&mut app); // nobody pressed Save
+    assert_eq!(app.visible_notes(), ["Trip plan"]);
+    shot(&app, "notes-open");
+
+    relock(&mut app);
+    assert_eq!(app.section(), Section::Passwords, "a new session starts in Passwords");
+    open_note(&mut app, "Trip plan");
+    assert_eq!(app.note_text().unwrap(), "# Trip plan\nbuy tickets\n- milk\n- eggs");
+}
+
+#[test]
+fn enter_continues_lists_and_an_empty_item_ends_the_list() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "1. one\n");
+    assert_eq!(app.note_text().unwrap(), "1. one\n2. ", "the next number is already there");
+    type_note(&mut app, "two\n");
+    assert_eq!(app.note_text().unwrap(), "1. one\n2. two\n3. ");
+    // Enter on the empty "3. " removes the marker and ends the list.
+    type_note(&mut app, "\nafter");
+    assert_eq!(app.note_text().unwrap(), "1. one\n2. two\nafter");
+}
+
+#[test]
+fn a_check_box_toggles_with_the_keyboard_and_only_on_a_check_line() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "- [ ] task");
+    let _ = app.update(Message::NoteCheck);
+    assert_eq!(app.note_text().unwrap(), "- [x] task");
+    let _ = app.update(Message::NoteCheck);
+    assert_eq!(app.note_text().unwrap(), "- [ ] task");
+    type_note(&mut app, "\nplain");
+    let _ = app.update(Message::NoteCheck);
+    // Enter continued the check list, so the new line has a box too; toggling flips only that line.
+    assert_eq!(app.note_text().unwrap(), "- [ ] task\n- [x] plain");
+    let _ = app.update(Message::NoteEdit(Action::Move(iced::widget::text_editor::Motion::Up)));
+    let _ = app.update(Message::NoteCheck);
+    assert_eq!(app.note_text().unwrap(), "- [x] task\n- [x] plain");
+}
+
+#[test]
+fn a_cyrillic_title_comes_from_the_first_line_and_search_finds_it() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "\u{417}\u{430}\u{43c}\u{435}\u{442}\u{43a}\u{430} \u{43f}\u{440}\u{43e} \u{43a}\u{43e}\u{444}\u{435}\n\u{442}\u{435}\u{43b}\u{43e}");
+    saved(&mut app);
+    assert_eq!(app.visible_notes(), ["\u{417}\u{430}\u{43c}\u{435}\u{442}\u{43a}\u{430} \u{43f}\u{440}\u{43e} \u{43a}\u{43e}\u{444}\u{435}"]);
+    let _ = app.update(Message::Search("\u{41a}\u{41e}\u{424}\u{415}".into()));
+    assert_eq!(app.visible_notes().len(), 1);
+    let _ = app.update(Message::Search("tea".into()));
+    assert!(app.visible_notes().is_empty());
+}
+
+#[test]
+fn locking_right_after_typing_still_saves_the_note() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "Quick thought\nwritten one second before the lock");
+    relock(&mut app); // no wait for the timer
+    open_note(&mut app, "Quick thought");
+    assert_eq!(app.note_text().unwrap(), "Quick thought\nwritten one second before the lock");
+}
+
+#[test]
+fn switching_to_another_note_saves_the_first_one() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "First\nbody one");
+    saved(&mut app);
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "Second");
+    open_note(&mut app, "First"); // leaves "Second" unsaved on purpose
+    let _ = app.update(Message::NoteEdit(Action::Move(iced::widget::text_editor::Motion::DocumentEnd)));
+    type_note(&mut app, "!");
+    let _ = app.update(Message::Section(Section::Passwords)); // leaving the section saves too
+    settle(&mut app, |a| a.id_of_note("Second").is_some());
+    open_note(&mut app, "Second");
+    assert_eq!(app.note_text().unwrap(), "Second");
+    open_note(&mut app, "First");
+    assert_eq!(app.note_text().unwrap(), "First\nbody one!");
+}
+
+#[test]
+fn a_note_with_nothing_in_it_is_never_created() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "   ");
+    let _ = app.update(Message::NewEntry);
+    let _ = app.update(Message::Section(Section::Passwords));
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = app.update(Message::Poll);
+    }
+    let _ = app.update(Message::Section(Section::Notes));
+    assert!(app.visible_notes().is_empty());
+}
+
+#[test]
+fn pinned_notes_lead_and_tags_are_searchable() {
+    let (_d, mut app) = in_notes();
+    for (title, pin, tags) in [("Old pinned", true, "ideas"), ("Newer plain", false, "work")] {
+        let _ = app.update(Message::NewEntry);
+        type_note(&mut app, title);
+        if pin {
+            let _ = app.update(Message::NotePin);
+        }
+        let _ = app.update(Message::NoteTags(tags.into()));
+        saved(&mut app);
+        std::thread::sleep(Duration::from_millis(1100)); // modified times have one-second resolution
+    }
+    assert_eq!(app.visible_notes(), ["Old pinned", "Newer plain"]);
+    shot(&app, "notes-list-pinned");
+    let _ = app.update(Message::Search("#work".into()));
+    assert_eq!(app.visible_notes(), ["Newer plain"]);
+    let _ = app.update(Message::Search(String::new()));
+    relock(&mut app);
+    open_note(&mut app, "Old pinned");
+    assert_eq!(app.tags_of("Old pinned"), ["\u{25B2}", "ideas"]);
+}
+
+#[test]
+fn deleting_a_note_asks_first() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "Doomed note");
+    saved(&mut app);
+    let _ = app.update(Message::AskDelete);
+    shot(&app, "notes-confirm-delete");
+    let _ = app.update(Message::CancelEdit);
+    assert!(app.note_text().is_some(), "cancel keeps it");
+    let _ = app.update(Message::AskDelete);
+    let _ = app.update(Message::ConfirmDelete);
+    settle(&mut app, |a| a.visible_notes().is_empty());
+    assert!(app.note_text().is_none());
+}
+
+#[test]
+fn a_picture_dropped_in_the_notes_section_is_ignored() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::FileDropped(fixture("migration.png")));
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = app.update(Message::Poll);
+    }
+    let _ = app.update(Message::Section(Section::Passwords));
+    assert_eq!(app.item_names().len(), 4);
+}
+
+#[test]
+fn markdown_notes_render_with_styles() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(
+        &mut app,
+        "# Elba notes\nSome **bold**, *italic*, `code` and a [link](https://example.org).\n\n## Checklist\n- [x] write the editor\n- [ ] ship it\n\n> a quote\n```\nlet x = 1;\n```\n1. first\n2. second",
+    );
+    shot(&app, "notes-markdown");
+}
+
+// ---------------------------------------------------------------- command palette (4.4)
+
+fn palette(app: &mut Elba, q: &str) {
+    let _ = app.update(Message::PaletteToggle);
+    assert!(app.palette_open());
+    let _ = app.update(Message::PaletteQuery(q.into()));
+}
+
+#[test]
+fn the_palette_finds_entries_and_notes_and_opens_them() {
+    let (_d, mut app) = in_notes();
+    let _ = app.update(Message::NewEntry);
+    type_note(&mut app, "Garden ideas");
+    saved(&mut app);
+    let _ = app.update(Message::Section(Section::Passwords));
+
+    palette(&mut app, "git");
+    let labels: Vec<_> = app.palette_rows("git").into_iter().map(|r| r.label).collect();
+    assert_eq!(labels, ["GitHub"]);
+    shot(&app, "palette");
+    let _ = app.update(Message::Enter);
+    assert!(!app.palette_open());
+    settle(&mut app, |a| a.detail_service() == Some("GitHub"));
+
+    palette(&mut app, "garden");
+    let _ = app.update(Message::Enter);
+    assert_eq!(app.section(), Section::Notes);
+    settle(&mut app, |a| a.note_text().is_some());
+    assert_eq!(app.note_text().unwrap(), "Garden ideas");
+}
+
+#[test]
+fn palette_commands_work_like_a_command_line() {
+    let (_d, mut app, clip) = unlocked();
+
+    palette(&mut app, "gen 24");
+    let _ = app.update(Message::Enter);
+    assert_eq!(clip.content().chars().count(), 24, "a 24-character password was copied");
+    assert_eq!(app.item_names().len(), 4, "and nothing was saved");
+
+    palette(&mut app, "find kozak");
+    let _ = app.update(Message::Enter);
+    // Search looks at names and tags, not logins: "kozak" is only in logins here.
+    assert!(app.visible_names().is_empty());
+    palette(&mut app, "find git");
+    let _ = app.update(Message::Enter);
+    assert_eq!(app.visible_names(), ["GitHub"]);
+}
+
+#[test]
+fn palette_arrows_wrap_escape_closes_and_lock_locks() {
+    let (_d, mut app, _clip) = unlocked();
+    palette(&mut app, "");
+    let n = app.palette_rows("").len();
+    assert!(n >= 5, "an empty box lists the actions");
+    let _ = app.update(Message::PaletteMove(-1)); // from the top to the last row
+    let _ = app.update(Message::PaletteMove(1));
+    let _ = app.update(Message::CancelEdit);
+    assert!(!app.palette_open());
+
+    palette(&mut app, "lock");
+    let _ = app.update(Message::Enter);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    let _ = app.update(Message::PaletteToggle);
+    assert!(!app.palette_open(), "no palette on the lock screen");
+}
+
+#[test]
+fn the_palette_makes_new_things_in_the_right_section() {
+    let (_d, mut app, _clip) = unlocked();
+    palette(&mut app, "note");
+    let _ = app.update(Message::Enter);
+    assert_eq!(app.section(), Section::Notes);
+    assert!(app.note_is_saved());
+    type_note(&mut app, "From the palette");
+    saved(&mut app);
+    assert_eq!(app.visible_notes(), ["From the palette"]);
+    palette(&mut app, "new");
+    let _ = app.update(Message::Enter);
+    assert_eq!((app.section(), app.mode_name()), (Section::Passwords, "edit"));
+}
+
+// ---------------------------------------------------------------- files (stage 6)
+
+fn in_files() -> (tempfile::TempDir, Elba) {
+    let (d, mut app, _clip) = unlocked();
+    let _ = app.update(Message::Section(Section::Files));
+    assert_eq!(app.section(), Section::Files);
+    (d, app)
+}
+
+/// A fresh folder next to the vault, for source files and exports.
+fn scratch(d: &tempfile::TempDir, name: &str) -> PathBuf {
+    let p = d.path().join(name);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn drop_and_wait(app: &mut Elba, paths: &[&PathBuf], expect: &[&str]) {
+    for p in paths {
+        let _ = app.update(Message::FileDropped((*p).clone()));
+    }
+    settle(app, |a| !a.file_job_active() && expect.iter().all(|n| a.id_of_file(n).is_some()));
+}
+
+fn view_file(app: &mut Elba, name: &str) {
+    let id = app.id_of_file(name).unwrap_or_else(|| panic!("no file {name:?}: {:?}", app.file_names()));
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::FileView);
+    settle(app, |a| a.file_view_kind() != "");
+}
+
+fn listing(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn dropping_files_and_a_folder_encrypts_them_and_leaves_the_originals() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("notes.txt"), "plain text").unwrap();
+    let folder = scratch(&d, "src/project");
+    std::fs::write(folder.join("a.md"), "# a").unwrap();
+    let f = src.join("notes.txt");
+    drop_and_wait(&mut app, &[&f, &folder], &["notes.txt", "project"]);
+    assert!(f.exists() && folder.join("a.md").exists(), "originals stay unless asked");
+    assert!(app.status_text().unwrap().contains("2 items encrypted"), "{:?}", app.status_text());
+    shot(&app, "files-list");
+}
+
+#[test]
+fn a_text_file_is_viewed_from_memory_and_nothing_is_written_to_disk() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("todo.txt"), "buy milk\nfix elba").unwrap();
+    let f = src.join("todo.txt");
+    drop_and_wait(&mut app, &[&f], &["todo.txt"]);
+    let before = (listing(d.path()), listing(&src));
+    view_file(&mut app, "todo.txt");
+    assert_eq!(app.file_view_kind(), "text");
+    assert_eq!(app.file_view_text().unwrap(), "buy milk\nfix elba");
+    shot(&app, "files-view-text");
+    assert_eq!((listing(d.path()), listing(&src)), before, "viewing created no files");
+}
+
+#[test]
+fn markdown_and_pictures_have_viewers_and_binary_or_broken_files_are_refused() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("readme.md"), "# Title\n- [x] done\n**bold**").unwrap();
+    std::fs::copy(fixture("screenshot.png"), src.join("shot.png")).unwrap();
+    std::fs::write(src.join("bad.png"), b"not a picture").unwrap();
+    std::fs::write(src.join("bin.txt"), b"a\0b").unwrap();
+    let all: Vec<PathBuf> = ["readme.md", "shot.png", "bad.png", "bin.txt"].iter().map(|n| src.join(n)).collect();
+    let refs: Vec<&PathBuf> = all.iter().collect();
+    drop_and_wait(&mut app, &refs, &["readme.md", "shot.png", "bad.png", "bin.txt"]);
+
+    view_file(&mut app, "readme.md");
+    assert_eq!(app.file_view_kind(), "markdown");
+    shot(&app, "files-view-markdown");
+    view_file(&mut app, "shot.png");
+    assert_eq!(app.file_view_kind(), "picture");
+    shot(&app, "files-view-picture");
+    view_file(&mut app, "bad.png");
+    assert_eq!(app.file_view_kind(), "refused");
+    assert!(app.file_view_refusal().unwrap().contains("picture"));
+    view_file(&mut app, "bin.txt");
+    assert_eq!(app.file_view_kind(), "refused");
+    assert!(app.file_view_refusal().unwrap().contains("binary"));
+}
+
+#[test]
+fn the_viewer_is_read_only() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("a.txt"), "abc").unwrap();
+    let f = src.join("a.txt");
+    drop_and_wait(&mut app, &[&f], &["a.txt"]);
+    view_file(&mut app, "a.txt");
+    let _ = app.update(Message::FileViewAction(Action::Edit(Edit::Insert('X'))));
+    assert_eq!(app.file_view_text().unwrap(), "abc");
+}
+
+#[test]
+fn export_writes_a_copy_that_never_overwrites() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    let out = scratch(&d, "out");
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(src.join("blob.bin"), &data).unwrap();
+    let f = src.join("blob.bin");
+    drop_and_wait(&mut app, &[&f], &["blob.bin"]);
+    app.set_export_dir(out.clone());
+    let id = app.id_of_file("blob.bin").unwrap();
+    let _ = app.update(Message::Select(id));
+    for _ in 0..2 {
+        let _ = app.update(Message::FileExport);
+        settle(&mut app, |a| !a.file_job_active());
+    }
+    assert_eq!(listing(&out), vec!["blob (1).bin", "blob.bin"]);
+    assert_eq!(std::fs::read(out.join("blob.bin")).unwrap(), data);
+    assert!(app.status_text().unwrap().contains("not encrypted"));
+}
+
+#[test]
+fn deleting_a_file_asks_first() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("x.txt"), "x").unwrap();
+    let f = src.join("x.txt");
+    drop_and_wait(&mut app, &[&f], &["x.txt"]);
+    let id = app.id_of_file("x.txt").unwrap();
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::ConfirmDelete); // without asking: nothing happens
+    assert!(app.id_of_file("x.txt").is_some());
+    let _ = app.update(Message::AskDelete);
+    shot(&app, "files-confirm-delete");
+    let _ = app.update(Message::CancelEdit);
+    assert!(app.id_of_file("x.txt").is_some());
+    let _ = app.update(Message::AskDelete);
+    let _ = app.update(Message::ConfirmDelete);
+    settle(&mut app, |a| a.id_of_file("x.txt").is_none());
+}
+
+#[test]
+fn originals_are_removed_only_when_asked() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("gone.txt"), "secret").unwrap();
+    let f = src.join("gone.txt");
+    let _ = app.update(Message::FileToggleRemove);
+    drop_and_wait(&mut app, &[&f], &["gone.txt"]);
+    assert!(!f.exists());
+    assert!(app.status_text().unwrap().contains("may still be recoverable"), "{:?}", app.status_text());
+    view_file(&mut app, "gone.txt");
+    assert_eq!(app.file_view_text().unwrap(), "secret");
+}
+
+#[test]
+fn a_file_opened_from_the_ram_copy_is_saved_back_and_wiped() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("doc.txt"), "v1").unwrap();
+    let f = src.join("doc.txt");
+    drop_and_wait(&mut app, &[&f], &["doc.txt"]);
+    let seen: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let s2 = seen.clone();
+    app.set_launcher(move |p| {
+        *s2.lock().unwrap() = Some(p.to_path_buf());
+        true
+    });
+    let id = app.id_of_file("doc.txt").unwrap();
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::FileOpen);
+    settle(&mut app, |a| a.file_ram_open().is_some() && !a.file_job_active());
+    let path = seen.lock().unwrap().clone().expect("the launcher got the path");
+    assert_eq!(std::fs::read(&path).unwrap(), b"v1");
+    shot(&app, "files-ram-open");
+    std::fs::write(&path, b"v2 edited").unwrap();
+    let _ = app.update(Message::FileSync);
+    settle(&mut app, |a| a.file_ram_open().is_none() && !a.file_job_active());
+    assert!(!path.exists(), "the RAM copy is gone");
+    view_file(&mut app, "doc.txt");
+    assert_eq!(app.file_view_text().unwrap(), "v2 edited");
+}
+
+#[test]
+fn locking_wipes_an_open_ram_copy_and_the_viewer() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("doc.txt"), "keep").unwrap();
+    let f = src.join("doc.txt");
+    drop_and_wait(&mut app, &[&f], &["doc.txt"]);
+    view_file(&mut app, "doc.txt");
+    let seen: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let s2 = seen.clone();
+    app.set_launcher(move |p| {
+        *s2.lock().unwrap() = Some(p.to_path_buf());
+        true
+    });
+    let _ = app.update(Message::FileOpen);
+    settle(&mut app, |a| a.file_ram_open().is_some() && !a.file_job_active());
+    let path = seen.lock().unwrap().clone().unwrap();
+    assert!(path.exists());
+    relock(&mut app);
+    assert!(!path.exists());
+    assert_eq!(app.file_view_kind(), "");
+    assert_eq!(app.file_ram_open(), None);
+    assert_eq!(app.section(), Section::Passwords);
+}
+
+#[test]
+fn a_symlink_or_missing_path_is_reported_not_fatal() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("t.txt"), "t").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src.join("t.txt"), src.join("l.txt")).unwrap();
+    let link = src.join("l.txt");
+    let missing = src.join("nope");
+    drop_and_wait(&mut app, &[&link, &missing], &[]);
+    assert!(app.file_names().is_empty());
+    assert!(app.status_text().unwrap().contains("failed"), "{:?}", app.status_text());
+}
+
+#[test]
+fn files_are_found_by_search_and_ignored_in_the_other_sections() {
+    let (d, mut app) = in_files();
+    let src = scratch(&d, "src");
+    std::fs::write(src.join("alpha.txt"), "a").unwrap();
+    std::fs::write(src.join("beta.txt"), "b").unwrap();
+    let (a, b) = (src.join("alpha.txt"), src.join("beta.txt"));
+    drop_and_wait(&mut app, &[&a, &b], &["alpha.txt", "beta.txt"]);
+    let _ = app.update(Message::Search("alp".into()));
+    assert_eq!(app.file_names(), vec!["alpha.txt"]);
+    let _ = app.update(Message::Section(Section::Passwords));
+    assert_eq!(app.item_names().len(), 4, "files do not show up as passwords");
+    let _ = app.update(Message::Section(Section::Notes));
+    assert!(app.visible_notes().is_empty());
+}
+
+#[test]
+fn a_click_elsewhere_on_the_login_screen_keeps_the_caret_in_the_field() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault(&d), opts(0));
+    let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(5)));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(sim_settings(), Size::new(1200.0, 720.0), app.view());
+        sim.click(iced_test::selector::id("pw")).unwrap();
+        sim.point_at(iced::Point::new(5.0, 5.0)); // the empty corner
+        sim.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))]);
+        sim.typewrite("ab");
+        sim.into_messages().collect()
+    };
+    let n = msgs.iter().filter(|m| matches!(m, Message::PwEdit(_))).count();
+    assert_eq!(n, 2, "typing still reaches the field after a click elsewhere");
+}
+
+// ---------------------------------------------------------------- import and audit (stage 7)
+
+fn csv_file(d: &tempfile::TempDir, name: &str, text: &str) -> PathBuf {
+    let p = d.path().join(name);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+fn open_wizard(app: &mut Elba, p: &PathBuf) {
+    let _ = app.update(Message::FileDropped(p.clone()));
+    settle(app, |a| a.import_summary().is_some());
+    // the answer about existing entries
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = app.update(Message::Poll);
+    }
+}
+
+const BITWARDEN: &str = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,0,login,Новый сервис,\"строка1\nстрока2\",,0,https://new.example,мой,\"p,\"\"w\"\"\",\n,0,login,GitHub,,,0,https://github.com,kozak_dev,other-pw,\n,0,login,Fresh,,,0,https://fresh.example,me,Zq8#vL2!mXp9,\n,0,note,A note,hi,,0,,,,\n";
+
+#[test]
+fn a_csv_dropped_on_the_list_opens_a_preview_and_imports_in_one_go() {
+    let (d, mut app, _c) = unlocked();
+    let p = csv_file(&d, "export.csv", BITWARDEN);
+    open_wizard(&mut app, &p);
+    let (f, add, dups, skipped) = app.import_summary().unwrap();
+    assert_eq!(f, elba_app::import::Format::Bitwarden);
+    assert_eq!((add, dups, skipped), (2, 1, 1), "GitHub/kozak_dev is already there; the note is skipped");
+    shot(&app, "import-preview");
+    let _ = app.update(Message::ImportRun);
+    settle(&mut app, |a| a.import_summary().is_none() && a.item_names().len() == 6);
+    assert!(app.item_names().contains(&"Новый сервис"));
+    assert_eq!(app.tags_of("Fresh"), vec!["bitwarden".to_string()]);
+    assert!(app.status_text().unwrap().contains("still on disk"), "{:?}", app.status_text());
+    assert!(p.exists());
+}
+
+#[test]
+fn duplicates_can_be_included_and_the_csv_can_be_removed() {
+    let (d, mut app, _c) = unlocked();
+    let p = csv_file(&d, "export.csv", BITWARDEN);
+    open_wizard(&mut app, &p);
+    let _ = app.update(Message::ImportDups);
+    assert_eq!(app.import_summary().unwrap().1, 3);
+    let _ = app.update(Message::ImportRemove);
+    let _ = app.update(Message::ImportRun);
+    settle(&mut app, |a| a.import_summary().is_none() && a.item_names().len() == 7);
+    assert!(!p.exists());
+    assert!(app.status_text().unwrap().contains("may still be recoverable"));
+}
+
+#[test]
+fn cancel_imports_nothing_and_a_bad_file_says_why() {
+    let (d, mut app, _c) = unlocked();
+    let p = csv_file(&d, "export.csv", BITWARDEN);
+    open_wizard(&mut app, &p);
+    let _ = app.update(Message::CancelEdit);
+    assert!(app.import_summary().is_none());
+    assert_eq!(app.item_names().len(), 4);
+
+    let bad = csv_file(&d, "bad.csv", "a,b\n\"never closed");
+    let _ = app.update(Message::FileDropped(bad));
+    settle(&mut app, |a| a.status_text().map_or(false, |t| t.starts_with("Import:")));
+    assert!(app.import_summary().is_none());
+    assert!(app.status_text().unwrap().contains("quote"));
+}
+
+#[test]
+fn an_unknown_csv_is_mapped_by_hand_and_the_wizard_can_change_the_format() {
+    let (d, mut app, _c) = unlocked();
+    let p = csv_file(&d, "odd.csv", "Konto;Zugang;Geheim\nBank;me;Zq8#vL2!mXp9\nShop;me;Wv3&nB7@kQd1\n");
+    open_wizard(&mut app, &p);
+    assert_eq!(app.import_summary().unwrap().0, elba_app::import::Format::Generic);
+    assert_eq!(app.import_summary().unwrap().1, 0, "nothing is mapped yet: no entries");
+    // service -> column 1, login -> column 2, password -> column 3 (each click moves one column on)
+    for (slot, clicks) in [(0, 1), (1, 2), (2, 3)] {
+        for _ in 0..clicks {
+            let _ = app.update(Message::ImportMap(slot));
+        }
+    }
+    assert_eq!(app.import_summary().unwrap().1, 2);
+    shot(&app, "import-generic");
+    let _ = app.update(Message::ImportRun);
+    settle(&mut app, |a| a.import_summary().is_none() && a.item_names().len() == 6);
+    assert_eq!(app.tags_of("Bank"), vec!["imported".to_string()]);
+}
+
+#[test]
+fn locking_closes_the_wizard() {
+    let (d, mut app, _c) = unlocked();
+    let p = csv_file(&d, "export.csv", BITWARDEN);
+    open_wizard(&mut app, &p);
+    relock(&mut app);
+    assert!(app.import_summary().is_none());
+}
+
+#[test]
+fn the_audit_lists_weak_and_repeated_passwords_and_jumps_to_the_entry() {
+    use elba_desktop::app::audit::AuditTab;
+    let (_d, mut app, _c) = unlocked();
+    let _ = app.update(Message::Section(Section::Audit));
+    settle(&mut app, |a| a.audit_report().is_some());
+    let r = app.audit_report().unwrap();
+    assert_eq!((r.checked, r.weak.len(), r.repeated.len(), r.old.len()), (4, 4, 1, 0), "all four use hunter2");
+    shot(&app, "audit-weak");
+    let _ = app.update(Message::AuditTab(AuditTab::Repeated));
+    shot(&app, "audit-repeated");
+    let id = app.id_of("Yandex").unwrap();
+    let _ = app.update(Message::AuditOpen(id));
+    assert_eq!(app.section(), Section::Passwords);
+    settle(&mut app, |a| a.detail_service() == Some("Yandex"));
+}
+
+fn run_palette(app: &mut Elba, query: &str) {
+    let _ = app.update(Message::PaletteToggle);
+    let _ = app.update(Message::PaletteQuery(query.to_string()));
+    let _ = app.update(Message::PaletteRun(0));
+}
+
+#[test]
+fn sounds_follow_the_events_and_the_palette_switches_them_off_and_on() {
+    use elba_sound::Event;
+    let (d, mut app, _) = unlocked();
+    let path = d.path().join("vault.elba");
+    assert!(app.sounds().contains(&Event::Unlock), "{:?}", app.sounds());
+
+    let _ = app.update(Message::LockNow);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    assert_eq!(app.sounds().last(), Some(&Event::Lock));
+
+    // Off: nothing more is played, and the choice survives a restart.
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    run_palette(&mut app, "sound off");
+    assert!(!app.settings().sound);
+    let n = app.sounds().len();
+    let _ = app.update(Message::LockNow);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    assert_eq!(app.sounds().len(), n);
+    let again = Elba::new(path.clone(), opts(0));
+    assert!(!again.settings().sound);
+}
+
+#[test]
+fn splash_off_shows_the_finished_logo_at_once_and_is_remembered() {
+    use elba_app::settings::Splash;
+    let (d, mut app, _) = unlocked();
+    let path = d.path().join("vault.elba");
+    run_palette(&mut app, "splash off");
+    assert_eq!(app.settings().splash, Splash::Off);
+    let _ = app.update(Message::LockNow);
+    settle(&mut app, |a| a.screen == Screen::Login);
+    // No animation frames are requested for the login logo any more.
+    shot(&app, "login-splash-off");
+    let again = Elba::new(path, opts(0));
+    assert_eq!(again.settings().splash, Splash::Off);
+}
+
+#[test]
+fn the_address_opens_in_the_browser_only_with_the_command_key_and_only_if_it_is_web() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_d, mut app, _) = unlocked();
+    let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+    let o = opened.clone();
+    app.set_url_launcher(move |u| {
+        o.borrow_mut().push(u.to_string());
+        true
+    });
+    run_palette(&mut app, "github");
+    settle(&mut app, |a| a.detail_service() == Some("GitHub"));
+    shot(&app, "detail-dates");
+
+    // A plain click only explains.
+    let _ = app.update(Message::OpenUrl);
+    assert!(opened.borrow().is_empty());
+    assert!(app.status_text().unwrap().contains("Hold"), "{:?}", app.status_text());
+
+    app.set_cmd_down(true);
+    let _ = app.update(Message::OpenUrl);
+    assert_eq!(*opened.borrow(), vec!["https://github.com".to_string()]);
+}
+
+#[test]
+fn sorting_by_date_reorders_the_list_and_is_remembered() {
+    let (d, mut app, _) = unlocked();
+    let by_name = app.visible_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(by_name[0], "Dprofile");
+    run_palette(&mut app, "sort created");
+    assert_eq!(app.settings().sort, elba_app::settings::Sort::Created);
+    let same_second = app.visible_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // All four were made within the same second, so ties fall back to the name.
+    assert_eq!(same_second, by_name);
+    shot(&app, "list-sorted-created");
+    let again = Elba::new(d.path().join("vault.elba"), opts(0));
+    assert_eq!(again.settings().sort, elba_app::settings::Sort::Created);
+}
+
+#[test]
+fn volume_is_set_from_the_palette_and_remembered() {
+    let (d, mut app, _) = unlocked();
+    run_palette(&mut app, "volume 100");
+    assert_eq!(app.settings().volume, 1.0);
+    run_palette(&mut app, "volume 30%");
+    assert!((app.settings().volume - 0.3).abs() < 1e-6);
+    let again = Elba::new(d.path().join("vault.elba"), opts(0));
+    assert!((again.settings().volume - 0.3).abs() < 1e-6);
+}
+
+#[test]
+fn themes_switch_colours_persist_and_custom_files_are_read() {
+    use elba_desktop::theme;
+    let (d, mut app, _) = unlocked();
+    assert!(app.theme_names().iter().any(|n| n == "Phosphor"));
+    run_palette(&mut app, "theme phosphor");
+    assert_eq!(app.settings().theme, "Phosphor");
+    assert_eq!(theme::bg(), theme::builtin("Phosphor").unwrap().bg);
+    shot(&app, "theme-phosphor");
+
+    // The settings panel opens with ⌘, and lists the themes; clicking one changes it.
+    let _ = app.update(Message::SettingsToggle);
+    shot(&app, "settings-panel");
+    let _ = app.update(Message::ThemeSet("Light".into()));
+    assert_eq!(app.settings().theme, "Light");
+    shot(&app, "theme-light");
+    let _ = app.update(Message::SettingsToggle);
+
+    // A theme the user wrote is found after a restart; a broken one is ignored.
+    let dir = d.path().join("themes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mine.theme"), "name = Mine\nbg = #101010\na1 = #FF00AA\n").unwrap();
+    std::fs::write(dir.join("bad.theme"), "name = Bad\nbg = nothex\n").unwrap();
+    std::fs::write(d.path().join("settings.conf"), "theme = mine\n").unwrap();
+    let again = Elba::new(d.path().join("vault.elba"), opts(0));
+    assert!(again.theme_names().iter().any(|n| n == "Mine"));
+    assert!(!again.theme_names().iter().any(|n| n == "Bad"));
+    assert_eq!(theme::bg(), theme::parse_hex("#101010").unwrap());
+    theme::set(theme::ELBA);
+}
+
+#[test]
+fn a_bitwarden_json_dropped_on_the_list_imports_with_folder_tags_and_the_original_dates() {
+    let (d, mut app, _c) = unlocked();
+    let json = r#"{"encrypted":false,"folders":[{"id":"f1","name":"Work stuff"}],"items":[
+      {"type":1,"folderId":"f1","name":"Coinkeeper","login":{"uris":[{"uri":"https://coinkeeper.me"}],"username":"winmann","password":"k9#Vz!q2Lm8@Xr4T"},
+       "creationDate":"2023-03-19T10:23:46.013Z","revisionDate":"2023-09-30T20:27:15.716Z"},
+      {"type":2,"name":"A note","notes":"x"}]}"#;
+    let p = csv_file(&d, "bitwarden_export.json", json);
+    open_wizard(&mut app, &p);
+    let (f, add, _dups, skipped) = app.import_summary().unwrap();
+    assert_eq!((f, add, skipped), (elba_app::import::Format::Bitwarden, 1, 1));
+    let _ = app.update(Message::ImportRun);
+    settle(&mut app, |a| a.import_summary().is_none() && a.dates_of("Coinkeeper").is_some());
+    assert_eq!(app.dates_of("Coinkeeper"), Some((1_679_221_426, 1_696_105_635)));
+    assert_eq!(app.tags_of("Coinkeeper"), vec!["bitwarden".to_string(), "Work-stuff".to_string()]);
+    // The date the entry has now is the one from the old manager, not today's.
+    run_palette(&mut app, "coinkeeper");
+    settle(&mut app, |a| a.detail_service() == Some("Coinkeeper"));
+    shot(&app, "detail-imported-dates");
 }

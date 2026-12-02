@@ -5,7 +5,7 @@
 //! to a fixed-size wiped buffer, and it draws a mask that does not depend on how many
 //! characters were typed: nothing on screen shows the length. Residual risk, documented:
 //! the windowing layer holds each typed character briefly in its own event.
-use crate::theme::{A4, MINT};
+use crate::theme::{self, a3, a4, blue, bg, mint};
 use elba_app::secret::SecretEdit;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
@@ -27,10 +27,14 @@ pub struct SecretInput<'a, Message> {
     size: f32,
     on_edit: Box<dyn Fn(SecretEdit) -> Message + 'a>,
     on_submit: Option<Message>,
+    /// Box and hint text (forms). Without it the prompt and caret say where to type (login).
+    frame: Option<&'static str>,
+    /// A click outside does not take the focus away (the login box).
+    sticky: bool,
 }
 
 pub fn secret_input<'a, Message>(filled: bool, on_edit: impl Fn(SecretEdit) -> Message + 'a) -> SecretInput<'a, Message> {
-    SecretInput { id: None, filled, width: Length::Fixed(200.0), size: 16.0, on_edit: Box::new(on_edit), on_submit: None }
+    SecretInput { id: None, filled, width: Length::Fixed(200.0), size: 16.0, on_edit: Box::new(on_edit), on_submit: None, frame: None, sticky: false }
 }
 
 impl<'a, Message> SecretInput<'a, Message> {
@@ -44,6 +48,18 @@ impl<'a, Message> SecretInput<'a, Message> {
         self
     }
 
+    /// Draw a box like the other form fields, with `hint` shown while empty.
+    pub fn framed(mut self, hint: &'static str) -> Self {
+        self.frame = Some(hint);
+        self
+    }
+
+    /// The caret never leaves: clicking anywhere else keeps typing going into this field.
+    pub fn sticky(mut self, on: bool) -> Self {
+        self.sticky = on;
+        self
+    }
+
     pub fn on_submit(mut self, m: Message) -> Self {
         self.on_submit = Some(m);
         self
@@ -54,9 +70,19 @@ impl<'a, Message> SecretInput<'a, Message> {
     }
 }
 
-#[derive(Default)]
+/// The caret blinks: on for this long, then off for this long.
+const BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
 struct State {
     focused: bool,
+    /// Since when the caret has been blinking (reset by typing, so it stays solid while you type).
+    since: std::time::Instant,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State { focused: false, since: std::time::Instant::now() }
+    }
 }
 
 impl operation::Focusable for State {
@@ -65,6 +91,7 @@ impl operation::Focusable for State {
     }
     fn focus(&mut self) {
         self.focused = true;
+        self.since = std::time::Instant::now();
     }
     fn unfocus(&mut self) {
         self.focused = false;
@@ -112,15 +139,24 @@ where
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let over = cursor.is_over(layout.bounds());
-                if over != state.focused {
-                    state.focused = over;
+                let want = over || self.sticky;
+                if want != state.focused {
+                    state.focused = want;
+                    state.since = std::time::Instant::now();
                     shell.request_redraw();
                 }
                 if over {
                     shell.capture_event();
                 }
             }
+            Event::Window(iced::window::Event::RedrawRequested(now)) if state.focused => {
+                // Wake up again at the next change of the caret.
+                let phase = now.saturating_duration_since(state.since).as_millis() % (2 * BLINK.as_millis());
+                let next = if phase < BLINK.as_millis() { BLINK.as_millis() - phase } else { 2 * BLINK.as_millis() - phase };
+                shell.request_redraw_at(*now + std::time::Duration::from_millis(next as u64 + 5));
+            }
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) if state.focused => {
+                state.since = std::time::Instant::now();
                 match key.as_ref() {
                     Key::Named(Named::Enter) => {
                         if let Some(m) = &self.on_submit {
@@ -164,6 +200,34 @@ where
         let state = tree.state.downcast_ref::<State>();
         let b = layout.bounds();
         let cy = b.y + b.height / 2.0;
+        if let Some(hint) = self.frame {
+            renderer.fill_quad(
+                Quad {
+                    bounds: b,
+                    border: Border { color: if state.focused { blue() } else { theme::line() }, width: 1.0, radius: 0.0.into() },
+                    ..Quad::default()
+                },
+                theme::surface(),
+            );
+            if !self.filled && !state.focused {
+                renderer.fill_text(
+                    Text {
+                        content: hint.to_string(),
+                        bounds: Size::new(b.width, b.height),
+                        size: Pixels(self.size - 1.0),
+                        line_height: text::LineHeight::default(),
+                        font: renderer.default_font(),
+                        align_x: text::Alignment::Left,
+                        align_y: alignment::Vertical::Center,
+                        shaping: text::Shaping::Basic,
+                        wrapping: text::Wrapping::None,
+                    },
+                    Point::new(b.x + PAD, cy),
+                    theme::mix(bg(), a3(), 0.6),
+                    b,
+                );
+            }
+        }
         if self.filled {
             renderer.fill_text(
                 Text {
@@ -178,11 +242,12 @@ where
                     wrapping: text::Wrapping::None,
                 },
                 Point::new(b.x + PAD, cy),
-                A4,
+                a4(),
                 b,
             );
         }
-        if state.focused {
+        let caret_on = std::time::Instant::now().saturating_duration_since(state.since).as_millis() % (2 * BLINK.as_millis()) < BLINK.as_millis();
+        if state.focused && caret_on {
             let advance = self.size * 0.6; // IBM Plex Mono: 600/1000 em
             let n = if self.filled { MASK_BULLETS } else { 0 };
             let caret = Rectangle {
@@ -191,7 +256,7 @@ where
                 width: advance * 0.9,
                 height: self.size * 1.4,
             };
-            renderer.fill_quad(Quad { bounds: caret, border: Border::default(), ..Quad::default() }, MINT);
+            renderer.fill_quad(Quad { bounds: caret, border: Border::default(), ..Quad::default() }, mint());
         }
     }
 

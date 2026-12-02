@@ -392,7 +392,7 @@ impl App {
 
     fn key_intro(&mut self, k: KeyEvent) {
         let t = self.now - self.screen_t0;
-        let total = elba_app::art::intro_total();
+        let total = elba_app::art::cli_intro_total();
         if t < total {
             self.screen_t0 = self.now - total - 0.01; // skip to the end
         } else if k.code == KeyCode::Enter {
@@ -1247,7 +1247,7 @@ impl App {
                 lines.push(Line::from(""));
             }
         }
-        if t_all >= elba_app::art::intro_total() {
+        if t_all >= elba_app::art::cli_intro_total() {
             lines.push(Line::from(Span::styled(
                 if self.blink() { " Proceed...  (Enter)" } else { " Proceed...         " },
                 self.th.a4(),
@@ -1580,7 +1580,7 @@ impl App {
                 Screen::Login => " Enter: unlock   Ctrl-C: quit",
                 Screen::Resources => " Type a number + Enter, or a command letter. Ctrl-L: lock   Ctrl-C: quit",
                 Screen::Intro => {
-                    if self.now - self.screen_t0 >= elba_app::art::intro_total() {
+                    if self.now - self.screen_t0 >= elba_app::art::cli_intro_total() {
                         " Enter: proceed"
                     } else {
                         " Press any key to skip"

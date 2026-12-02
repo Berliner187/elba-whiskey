@@ -11,6 +11,7 @@ elba-core = { path = "../elba-core" }
 elba-platform = { path = "../elba-platform" }
 getrandom = "=0.2.15"
 hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.18"
 rqrr = { version = "0.11", default-features = false }
 sha1 = "0.10"

@@ -273,3 +273,195 @@ fn a_second_engine_cannot_open_a_vault_that_is_in_use() {
     let b = engine(0);
     assert!(matches!(call(&b, Command::Unlock { path: p, password: pw("pw") }), Reply::Err(Error::Locked)));
 }
+
+// ---- files ----
+
+fn open_vault(e: &Engine, p: &PathBuf) {
+    created(e, p);
+}
+
+#[test]
+fn import_export_roundtrip_file_and_folder() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+
+    let src = d.path().join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(src.join("a.bin"), &data).unwrap();
+    std::fs::write(src.join("sub").join("b.txt"), b"hello").unwrap();
+
+    let Reply::Imported { id: fid, removed } =
+        call(&e, Command::ImportPath { path: src.join("a.bin"), remove_original: false })
+    else {
+        panic!("import file")
+    };
+    assert!(removed.is_ok() && src.join("a.bin").exists());
+    let Reply::Imported { id: did, .. } = call(&e, Command::ImportPath { path: src.clone(), remove_original: false })
+    else {
+        panic!("import dir")
+    };
+
+    let out = d.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let Reply::Exported(fp) = call(&e, Command::ExportItem { id: fid, dest_dir: out.clone() }) else { panic!() };
+    assert_eq!(std::fs::read(&fp).unwrap(), data);
+    // a second export never overwrites
+    let Reply::Exported(fp2) = call(&e, Command::ExportItem { id: fid, dest_dir: out.clone() }) else { panic!() };
+    assert_ne!(fp, fp2);
+    let Reply::Exported(dp) = call(&e, Command::ExportItem { id: did, dest_dir: out.clone() }) else { panic!() };
+    assert_eq!(std::fs::read(dp.join("sub").join("b.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn read_file_in_memory_and_size_limit() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let f = d.path().join("pic.txt");
+    std::fs::write(&f, b"0123456789").unwrap();
+    let Reply::Imported { id, .. } = call(&e, Command::ImportPath { path: f, remove_original: false }) else { panic!() };
+
+    let Reply::Bytes(b) = call(&e, Command::ReadFile { id, max: 100 }) else { panic!() };
+    assert_eq!(&b[..], b"0123456789");
+    assert!(matches!(call(&e, Command::ReadFile { id, max: 5 }), Reply::Err(_)));
+}
+
+#[test]
+fn remove_original_deletes_source() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let f = d.path().join("secret.txt");
+    std::fs::write(&f, b"data").unwrap();
+    let Reply::Imported { removed, .. } = call(&e, Command::ImportPath { path: f.clone(), remove_original: true })
+    else {
+        panic!()
+    };
+    assert!(removed.is_ok());
+    assert!(!f.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_is_refused() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let target = d.path().join("t.txt");
+    std::fs::write(&target, b"x").unwrap();
+    let link = d.path().join("l.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(matches!(call(&e, Command::ImportPath { path: link, remove_original: false }), Reply::Err(_)));
+}
+
+#[test]
+fn session_open_sync_close_and_lock_wipes() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let f = d.path().join("doc.txt");
+    std::fs::write(&f, b"v1").unwrap();
+    let Reply::Imported { id, .. } = call(&e, Command::ImportPath { path: f, remove_original: false }) else { panic!() };
+
+    let Reply::SessionOpened { path, .. } = call(&e, Command::OpenSession(id)) else { panic!("open") };
+    assert_eq!(std::fs::read(&path).unwrap(), b"v1");
+    std::fs::write(&path, b"v2 changed").unwrap();
+    let Reply::SessionSynced { changed, closed } = call(&e, Command::SyncSession { close: true }) else { panic!() };
+    assert!(changed && closed);
+    assert!(!path.exists());
+    let Reply::Bytes(b) = call(&e, Command::ReadFile { id, max: 100 }) else { panic!() };
+    assert_eq!(&b[..], b"v2 changed");
+
+    // lock with an open RAM copy: the copy is wiped
+    let Reply::SessionOpened { path, .. } = call(&e, Command::OpenSession(id)) else { panic!() };
+    let _ = call(&e, Command::Lock);
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_cancelled_import_leaves_nothing_in_the_vault() {
+    let (d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let big = d.path().join("big.bin");
+    {
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(300 * 1024 * 1024).unwrap();
+    }
+    let id = e.send(Command::ImportPath { path: big, remove_original: false });
+    let end = Instant::now() + Duration::from_secs(60);
+    while e.progress().done() == 0 {
+        assert!(Instant::now() < end, "import never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    e.progress().cancel();
+    assert!(matches!(reply(&e, id), Reply::Err(Error::Cancelled)));
+    let Reply::Items(items) = call(&e, Command::List) else { panic!() };
+    assert!(items.is_empty(), "no half-written item");
+}
+
+#[test]
+fn many_entries_go_in_with_one_commit_and_logins_and_audit_work() {
+    use elba_core::{CreateOptions, ItemKind};
+    // The commit count, straight on the vault.
+    let d = tempfile::tempdir().unwrap();
+    let mut v = Vault::create(&d.path().join("v.elba"), "pw", CreateOptions { kdf: KdfParams::new(64, 1, 1), allow_weak_kdf: true }).unwrap();
+    let g = v.generation();
+    let items: Vec<_> = (0..50)
+        .map(|i| (format!("S{i}"), vec!["imported".to_string()], Credential::new(&format!("S{i}"), "u", "pw", "", "").encode().unwrap()))
+        .collect();
+    let ids = v.put_inline_many(ItemKind::Credential, &items).unwrap();
+    assert_eq!((ids.len(), v.generation()), (50, g + 1), "one commit for all");
+    v.close().unwrap();
+
+    // Through the engine.
+    let (_d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let creds = vec![
+        Credential::new("Mail", "me", "123456", "", ""),
+        Credential::new("Bank", "me", "k9#Vz!q2Lm8@Xr4T", "", ""),
+        Credential::new("Shop", "me", "k9#Vz!q2Lm8@Xr4T", "", ""),
+    ];
+    let Reply::ImportedMany(n) = call(&e, Command::ImportRecords { creds, tags: vec!["bitwarden".into()] }) else { panic!() };
+    assert_eq!(n, 3);
+    let Reply::Items(items) = call(&e, Command::List) else { panic!() };
+    assert!(items.iter().all(|i| i.tags == ["bitwarden"]) && items.len() == 3);
+    let Reply::Logins(l) = call(&e, Command::Logins) else { panic!() };
+    assert!(l.contains(&("Mail".to_string(), "me".to_string())));
+    let Reply::Audit(r) = call(&e, Command::Audit) else { panic!() };
+    assert_eq!((r.checked, r.weak.len(), r.repeated.len()), (3, 1, 1));
+    // An entry without a name stops the whole import: nothing is added.
+    let bad = vec![Credential::new("Ok", "", "x", "", ""), Credential::new("  ", "", "x", "", "")];
+    assert!(matches!(call(&e, Command::ImportRecords { creds: bad, tags: vec![] }), Reply::Err(_)));
+    let Reply::Items(items) = call(&e, Command::List) else { panic!() };
+    assert_eq!(items.len(), 3);
+}
+
+#[test]
+fn imported_entries_keep_their_own_dates_and_folder_tags_and_nonsense_dates_are_ignored() {
+    use elba_app::engine::ImportItem;
+    let (_d, p) = vault_path();
+    let e = engine(0);
+    open_vault(&e, &p);
+    let item = |name: &str, tags: &[&str], times| ImportItem { cred: Credential::new(name, "u", "k9#Vz!q2Lm8@Xr4T", "", ""), tags: tags.iter().map(|t| t.to_string()).collect(), times };
+    let items = vec![
+        item("Old", &["Work"], Some((1_679_221_426, 1_696_105_635))),
+        item("Swapped", &[], Some((1_696_105_635, 1_679_221_426))),
+        item("Future", &[], Some((1_679_221_426, 4_000_000_000))),
+        item("Plain", &[], None),
+    ];
+    let Reply::ImportedMany(n) = call(&e, Command::ImportItems { items, tags: vec!["bitwarden".into()] }) else { panic!() };
+    assert_eq!(n, 4);
+    let Reply::Items(list) = call(&e, Command::List) else { panic!() };
+    let by = |n: &str| list.iter().find(|i| i.name == n).unwrap().clone();
+    let old = by("Old");
+    assert_eq!((old.created, old.modified), (1_679_221_426, 1_696_105_635));
+    assert_eq!(old.tags, ["bitwarden", "Work"]);
+    for n in ["Swapped", "Future", "Plain"] {
+        let i = by(n);
+        assert!(i.created > 1_700_000_000_i64 && i.created == i.modified, "{n}: {} {}", i.created, i.modified);
+    }
+}

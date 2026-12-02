@@ -188,9 +188,52 @@ pub fn say_total() -> f32 {
     start + 0.4
 }
 
-/// The whole first-start intro: HELLO, ELBA, SAY lines.
-pub fn intro_total() -> f32 {
+/// How long the power-on self-test screen is shown (before HELLO).
+pub const POST_SECS: f32 = 2.6;
+/// A new check line appears this often.
+const POST_STEP: f32 = 0.3;
+/// The memory counter runs while its line is the last one.
+const POST_MEM_MAX: u32 = 640;
+
+/// The power-on self-test, in the manner of an old workstation: a header, then one check per
+/// line, the memory count running up before it says OK. `t` is seconds since it started.
+/// Only lines that have appeared are returned.
+pub fn post_lines(t: f32) -> Vec<String> {
+    let checks: [(&str, &str); 6] = [
+        ("PROCESSOR", "OK"),
+        ("MEMORY", ""),
+        ("VAULT ENGINE", "OK"),
+        ("CIPHER  XCHACHA20-POLY1305", "OK"),
+        ("KEY DERIVATION  ARGON2ID", "OK"),
+        ("NETWORK", "NONE (BY DESIGN)"),
+    ];
+    let mut out = vec!["ELBA/POST  REV 3.0".to_string(), String::new()];
+    for (i, (name, state)) in checks.iter().enumerate() {
+        let appear = POST_STEP * (i as f32 + 1.0);
+        if t < appear {
+            break;
+        }
+        let dots = ".".repeat(34usize.saturating_sub(name.chars().count()));
+        if *name == "MEMORY" {
+            let k = (((t - appear) / (POST_STEP * 1.5)).clamp(0.0, 1.0) * POST_MEM_MAX as f32) as u32;
+            let done = k >= POST_MEM_MAX;
+            let tail = if done { "OK" } else { "" };
+            out.push(format!("{name} {dots} {k:04}K {tail}"));
+        } else {
+            out.push(format!("{name} {dots} {state}"));
+        }
+    }
+    out
+}
+
+/// The terminal intro (no self-test screen): HELLO, ELBA, SAY lines.
+pub fn cli_intro_total() -> f32 {
     HELLO_SECS + SWEEP_SECS + say_total()
+}
+
+/// The window's first-start intro: POST, then the same as the terminal's.
+pub fn intro_total() -> f32 {
+    POST_SECS + cli_intro_total()
 }
 
 #[cfg(test)]
@@ -257,7 +300,23 @@ mod tests {
 
     #[test]
     fn intro_phases_add_up() {
-        assert!((intro_total() - (HELLO_SECS + SWEEP_SECS + say_total())).abs() < 1e-6);
+        assert!((intro_total() - (POST_SECS + HELLO_SECS + SWEEP_SECS + say_total())).abs() < 1e-6);
         assert!(HELLO_SECS < intro_total());
+    }
+
+    #[test]
+    fn post_lines_appear_one_by_one_and_memory_counts_up() {
+        assert_eq!(post_lines(0.0).len(), 2);
+        let a = post_lines(POST_STEP * 3.0).len();
+        let b = post_lines(POST_SECS).len();
+        assert!(a < b);
+        let full = post_lines(POST_SECS);
+        assert!(full.iter().any(|l| l.starts_with("MEMORY") && l.ends_with("0640K OK")), "{full:?}");
+        assert!(full.last().unwrap().contains("NETWORK"));
+        let early = post_lines(POST_STEP * 2.0 + 0.05);
+        let mem = early.iter().find(|l| l.starts_with("MEMORY")).unwrap();
+        assert!(!mem.ends_with("OK"), "{mem}");
+        // Plain ASCII, so it draws in any font.
+        assert!(full.concat().is_ascii());
     }
 }

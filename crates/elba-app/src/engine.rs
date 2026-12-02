@@ -9,8 +9,11 @@
 use crate::policy::IdleLock;
 use elba_core::items::{Credential, HistoryEntry, HISTORY_MAX};
 use elba_core::{CreateOptions, Error, ItemId, ItemInfo, ItemKind, KdfParams, Migration, Vault};
+use crate::files::{self, JobProgress};
+use elba_core::session::{self, Open, SecureDir};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -51,9 +54,37 @@ pub enum Command {
     /// Replace the tags of an item (see `Vault::set_tags` for the limits).
     SetTags(ItemId, Vec<String>),
     Delete(ItemId),
+    /// Encrypt a file or folder. Progress is in [`Engine::progress`].
+    ImportPath { path: PathBuf, remove_original: bool },
+    /// Decrypt an item into a folder on disk.
+    ExportItem { id: ItemId, dest_dir: PathBuf },
+    /// The bytes of a file, for viewing in memory. Refused when larger than `max`.
+    ReadFile { id: ItemId, max: u64 },
+    /// Decrypt an item into a RAM-backed folder, for opening in another program.
+    OpenSession(ItemId),
+    /// Write changes from the RAM copy back; with `close`, remove the RAM copy too.
+    SyncSession { close: bool },
+    /// Service and login of every entry (no passwords), to spot duplicates before an import.
+    Logins,
+    /// Add many entries in ONE commit (all or none). `tags` go on every one.
+    ImportRecords { creds: Vec<Credential>, tags: Vec<String> },
+    /// The same, with what each entry brings from the other manager: its own tags (a folder)
+    /// and the times it was created and last changed there.
+    ImportItems { items: Vec<ImportItem>, tags: Vec<String> },
+    /// Weak, repeated and old passwords. The report holds names, never passwords.
+    Audit,
     VerifyPassword(Zeroizing<String>),
     ChangePassword { old: Zeroizing<String>, new: Zeroizing<String>, kdf_ms: u32 },
     Shutdown,
+}
+
+/// One entry of an import.
+pub struct ImportItem {
+    pub cred: Credential,
+    /// Added to the tags common to the whole import.
+    pub tags: Vec<String>,
+    /// (created, modified), Unix seconds.
+    pub times: Option<(i64, i64)>,
 }
 
 pub struct UnlockInfo {
@@ -72,6 +103,15 @@ pub enum Reply {
     Credential(Credential),
     Note(Zeroizing<String>),
     Saved(ItemId),
+    /// `removed`: what happened to the original when asked to remove it.
+    Logins(Vec<(String, String)>),
+    ImportedMany(usize),
+    Audit(crate::audit::Report),
+    Imported { id: ItemId, removed: Result<(), String> },
+    Exported(PathBuf),
+    Bytes(Zeroizing<Vec<u8>>),
+    SessionOpened { name: String, path: PathBuf },
+    SessionSynced { changed: bool, closed: bool },
     Ok,
     /// The command needs an unlocked vault.
     NotUnlocked,
@@ -92,6 +132,7 @@ struct Request {
 pub struct Engine {
     tx: Sender<Request>,
     rx: Receiver<Event>,
+    progress: Arc<JobProgress>,
     next: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
@@ -100,11 +141,13 @@ impl Engine {
     pub fn spawn(opts: EngineOptions) -> Engine {
         let (tx, req_rx) = channel::<Request>();
         let (ev_tx, rx) = channel::<Event>();
+        let progress = Arc::new(JobProgress::default());
+        let p2 = progress.clone();
         let join = std::thread::Builder::new()
             .name("elba-vault".into())
-            .spawn(move || run(req_rx, ev_tx, opts))
+            .spawn(move || run(req_rx, ev_tx, opts, p2))
             .expect("cannot start the vault thread");
-        Engine { tx, rx, next: AtomicU64::new(1), join: Some(join) }
+        Engine { tx, rx, progress, next: AtomicU64::new(1), join: Some(join) }
     }
 
     /// Queue a command and return at once. The id comes back in the matching `Event::Reply`.
@@ -112,6 +155,11 @@ impl Engine {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Request { id, cmd });
         id
+    }
+
+    /// Progress of the running import, export or session job; `cancel()` stops it.
+    pub fn progress(&self) -> &JobProgress {
+        &self.progress
     }
 
     pub fn try_recv(&self) -> Option<Event> {
@@ -132,15 +180,25 @@ impl Drop for Engine {
     }
 }
 
+struct Session {
+    dir: SecureDir,
+    open: Open,
+    name: String,
+}
+
 struct State {
     vault: Option<Vault>,
+    session: Option<Session>,
+    progress: Arc<JobProgress>,
     idle: IdleLock,
     test_kdf: Option<KdfParams>,
 }
 
-fn run(rx: Receiver<Request>, tx: Sender<Event>, opts: EngineOptions) {
+fn run(rx: Receiver<Request>, tx: Sender<Event>, opts: EngineOptions, progress: Arc<JobProgress>) {
     let mut st = State {
         vault: None,
+        session: None,
+        progress,
         idle: IdleLock::new(opts.autolock_secs, Instant::now()),
         test_kdf: opts.test_kdf,
     };
@@ -195,10 +253,28 @@ fn kdf_for(test: Option<KdfParams>, ms: u32) -> (KdfParams, bool) {
 }
 
 impl State {
+    /// Close the vault. An open RAM copy is saved back first and then wiped; if saving it
+    /// fails the vault still closes, and the error says the changes were lost.
     fn close(&mut self) -> Result<(), Error> {
-        match self.vault.take() {
+        let mut problem = None;
+        if let Some(mut s) = self.session.take() {
+            if let Some(v) = self.vault.as_mut() {
+                if let Err(e) = session::sync_back_with(v, &mut s.open, &|_| true) {
+                    problem = Some(format!("changes in the RAM copy of {} could not be saved: {e}", s.name));
+                }
+            }
+            if let Err(e) = s.dir.destroy() {
+                problem.get_or_insert(format!("the RAM copy could not be wiped: {e}"));
+            }
+        }
+        let closed = match self.vault.take() {
             Some(v) => v.close(),
             None => Ok(()),
+        };
+        match (closed, problem) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(p)) => Err(Error::Session(p)),
+            (Ok(()), None) => Ok(()),
         }
     }
 
@@ -270,12 +346,18 @@ impl State {
             other => {
                 let test_kdf = self.test_kdf;
                 let Some(v) = self.vault.as_mut() else { return Reply::NotUnlocked };
-                Self::with_vault(v, test_kdf, other)
+                Self::with_vault(v, test_kdf, &self.progress, &mut self.session, other)
             }
         }
     }
 
-    fn with_vault(v: &mut Vault, test_kdf: Option<KdfParams>, cmd: Command) -> Reply {
+    fn with_vault(
+        v: &mut Vault,
+        test_kdf: Option<KdfParams>,
+        progress: &JobProgress,
+        session: &mut Option<Session>,
+        cmd: Command,
+    ) -> Reply {
         let r: Result<Reply, Error> = (|| match cmd {
             Command::List => Ok(Reply::Items(sorted(v.list()))),
             Command::GetCredential(id) => Ok(Reply::Credential(v.get_credential(id)?)),
@@ -334,6 +416,75 @@ impl State {
                 v.delete(id)?;
                 Ok(Reply::Ok)
             }
+            Command::Logins => {
+                let mut out = Vec::new();
+                for it in v.list().into_iter().filter(|i| i.kind == ItemKind::Credential) {
+                    let c = v.get_credential(it.id)?;
+                    out.push((c.service.clone(), c.login.clone()));
+                }
+                Ok(Reply::Logins(out))
+            }
+            Command::ImportRecords { creds, tags } => {
+                let items = creds.into_iter().map(|cred| ImportItem { cred, tags: Vec::new(), times: None }).collect();
+                import_items(v, items, tags)
+            }
+            Command::ImportItems { items, tags } => import_items(v, items, tags),
+            Command::Audit => {
+                let mut all = Vec::new();
+                for it in v.list().into_iter().filter(|i| i.kind == ItemKind::Credential) {
+                    all.push((it.id, it.name.clone(), it.modified, v.get_credential(it.id)?));
+                }
+                Ok(Reply::Audit(crate::audit::audit(&all, now_secs())))
+            }
+            Command::ImportPath { path, remove_original } => {
+                let id = files::import_path(v, &path, progress)?;
+                let removed = if remove_original { files::remove_original(&path).map_err(|e| e.to_string()) } else { Ok(()) };
+                Ok(Reply::Imported { id, removed })
+            }
+            Command::ExportItem { id, dest_dir } => Ok(Reply::Exported(files::export_item(v, id, &dest_dir, progress)?)),
+            Command::ReadFile { id, max } => {
+                let info = v.info(id)?;
+                if info.kind != ItemKind::File {
+                    return Err(Error::InvalidParams("only files can be viewed"));
+                }
+                if info.size > max {
+                    return Err(Error::InvalidParams("the file is too large to view"));
+                }
+                // Reserved up front, so the buffer never grows and leaves copies behind.
+                let mut buf = Zeroizing::new(Vec::with_capacity(info.size as usize));
+                v.read_file(id, &mut *buf)?;
+                Ok(Reply::Bytes(buf))
+            }
+            Command::OpenSession(id) => {
+                if session.is_some() {
+                    return Err(Error::Session("close the open RAM copy first".into()));
+                }
+                let info = v.info(id)?;
+                progress.start(info.size);
+                let dir = SecureDir::create()?;
+                match session::open_item_with(&dir, v, id, &progress.cb()) {
+                    Ok(open) => {
+                        let reply = Reply::SessionOpened { name: info.name.clone(), path: open.path.clone() };
+                        *session = Some(Session { dir, open, name: info.name });
+                        Ok(reply)
+                    }
+                    Err(e) => {
+                        let _ = dir.destroy();
+                        Err(progress.map(e))
+                    }
+                }
+            }
+            Command::SyncSession { close } => {
+                let Some(s) = session.as_mut() else { return Err(Error::Session("no RAM copy is open".into())) };
+                progress.start(files::tree_bytes(&s.open.path));
+                let changed = session::sync_back_with(v, &mut s.open, &progress.cb()).map_err(|e| progress.map(e))?;
+                if close {
+                    if let Some(s) = session.take() {
+                        s.dir.destroy()?;
+                    }
+                }
+                Ok(Reply::SessionSynced { changed, closed: close })
+            }
             Command::VerifyPassword(pw) => {
                 v.verify_password(&pw)?;
                 Ok(Reply::Ok)
@@ -354,4 +505,23 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn import_items(v: &mut Vault, items: Vec<ImportItem>, tags: Vec<String>) -> Result<Reply, Error> {
+    let mut batch = Vec::with_capacity(items.len());
+    for it in &items {
+        let name = it.cred.service.trim().to_string();
+        if name.is_empty() {
+            return Err(Error::InvalidParams("every entry needs a service name"));
+        }
+        let mut all = tags.clone();
+        for t in &it.tags {
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                all.push(t.clone());
+            }
+        }
+        batch.push((name, all, it.cred.encode()?, it.times));
+    }
+    let ids = v.put_inline_many_at(ItemKind::Credential, &batch)?;
+    Ok(Reply::ImportedMany(ids.len()))
 }
