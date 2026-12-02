@@ -25,6 +25,7 @@ pub mod files;
 pub mod generator;
 pub mod import;
 pub mod markdown;
+pub mod party;
 pub mod policy;
 pub mod qr;
 pub mod secret;

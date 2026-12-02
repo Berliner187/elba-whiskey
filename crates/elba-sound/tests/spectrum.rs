@@ -77,3 +77,30 @@ fn volume_scales_and_zero_is_silence() {
     assert!((ps / pl - 0.25).abs() < 0.02);
     assert!(render(Event::Unlock, 0.0).iter().all(|v| *v == 0));
 }
+
+#[test]
+fn the_party_track_is_a_minute_of_dark_music_that_loops() {
+    let s = party::render(1.0);
+    let secs = s.len() as f32 / RATE as f32;
+    assert!((secs - party::LOOP_SECS).abs() < 0.01 && secs > 50.0 && secs <= 60.0, "{secs} s");
+    assert_eq!(party::BPM, 120.0);
+    let x: Vec<f32> = s.iter().map(|v| *v as f32 / i16::MAX as f32).collect();
+    let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.85 && peak <= 0.91, "peak {peak}");
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    assert!(rms > 0.12, "too quiet: {rms}");
+    // Dark: the first difference of a signal that lives below a few kHz is small next to it.
+    let d = (x.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>() / x.len() as f32).sqrt();
+    assert!(d / rms < 0.30, "too bright: {}", d / rms);
+    // The seam: the last and the first samples are close, no click when it repeats.
+    assert!((x[0] - x[x.len() - 1]).abs() < 0.05, "seam {} {}", x[0], x[x.len() - 1]);
+    // The kick lands exactly on every beat, so bar 1 and bar 9 start the same way.
+    let beat = (party::BEAT_SECS * RATE as f32) as usize;
+    let e = |from: usize| x[from..from + beat / 4].iter().map(|v| v * v).sum::<f32>();
+    assert!(e(0) > 0.5 * e(8 * 4 * beat), "the beat is missing");
+    // Quiet intro, full middle: the middle has more energy than the first bars.
+    let bar = 4 * beat;
+    let en = |b: usize| x[b * bar..(b + 1) * bar].iter().map(|v| v * v).sum::<f32>();
+    assert!(en(16) > en(0) * 1.3, "no build-up");
+    assert_eq!(party::render(0.0).iter().filter(|v| **v != 0).count(), 0);
+}

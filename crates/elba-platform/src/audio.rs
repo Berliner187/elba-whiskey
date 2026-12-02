@@ -6,16 +6,47 @@
 //! become an error in the program. The system volume and mute switch apply as usual.
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 /// Play 16-bit mono samples at `rate` Hz, in the background. Returns at once.
 pub fn play(samples: Vec<i16>, rate: u32) {
     if samples.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new().name("elba-sound".into()).spawn(move || play_blocking(&samples, rate));
+    let _ = std::thread::Builder::new().name("elba-sound".into()).spawn(move || play_blocking(&samples, rate, None));
+}
+
+/// A sound that repeats until it is stopped (or dropped).
+pub struct Loop {
+    stop: Arc<AtomicBool>,
+}
+
+impl Loop {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Play 16-bit mono samples over and over, in the background, until the returned handle is
+/// stopped or dropped. Returns at once.
+pub fn play_loop(samples: Vec<i16>, rate: u32) -> Loop {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    if !samples.is_empty() {
+        let _ = std::thread::Builder::new().name("elba-sound-loop".into()).spawn(move || play_blocking(&samples, rate, Some(&flag)));
+    }
+    Loop { stop }
 }
 
 #[cfg(target_os = "macos")]
-fn play_blocking(samples: &[i16], rate: u32) {
+fn play_blocking(samples: &[i16], rate: u32, repeat: Option<&AtomicBool>) {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -64,7 +95,22 @@ fn play_blocking(samples: &[i16], rate: u32) {
         fn AudioQueueDispose(queue: Queue, immediate: u8) -> i32;
     }
 
-    extern "C" fn done(_: *mut c_void, _: Queue, _: *mut QueueBuffer) {}
+    // Called when the system has played a buffer. In a loop the buffer goes straight back into
+    // the queue (until stopped), so the sound repeats without a gap.
+    extern "C" fn done(user: *mut c_void, queue: Queue, buffer: *mut QueueBuffer) {
+        if user.is_null() {
+            return;
+        }
+        // SAFETY: `user` is the address of the `AtomicBool` that `play_blocking` borrows for as
+        // long as the queue exists (the queue is stopped and disposed before it returns), and
+        // `queue` and `buffer` are the ones the system just handed to this callback.
+        unsafe {
+            let stop = &*(user as *const AtomicBool);
+            if !stop.load(Ordering::Relaxed) {
+                AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null());
+            }
+        }
+    }
 
     const LINEAR_PCM: u32 = 0x6C70_636D; // 'lpcm'
     const SIGNED_INTEGER_PACKED: u32 = 4 | 8; // kLinearPCMFormatFlagIsSignedInteger | IsPacked
@@ -87,30 +133,48 @@ fn play_blocking(samples: &[i16], rate: u32) {
     // alive for the whole function. Every call's status is checked; on any failure the queue
     // (if it exists) is disposed and we return.
     unsafe {
+        let user: *mut c_void = repeat.map_or(ptr::null_mut(), |f| f as *const AtomicBool as *mut c_void);
         let mut queue: Queue = ptr::null_mut();
-        if AudioQueueNewOutput(&format, done, ptr::null_mut(), ptr::null_mut(), ptr::null(), 0, &mut queue) != 0 || queue.is_null() {
+        if AudioQueueNewOutput(&format, done, user, ptr::null_mut(), ptr::null(), 0, &mut queue) != 0 || queue.is_null() {
             return;
         }
-        let mut buffer: *mut QueueBuffer = ptr::null_mut();
-        if AudioQueueAllocateBuffer(queue, bytes, &mut buffer) != 0 || buffer.is_null() || (*buffer).capacity < bytes {
+        // Two buffers in a loop, so one is always waiting while the other plays.
+        let count = if repeat.is_some() { 2 } else { 1 };
+        for _ in 0..count {
+            let mut buffer: *mut QueueBuffer = ptr::null_mut();
+            if AudioQueueAllocateBuffer(queue, bytes, &mut buffer) != 0 || buffer.is_null() || (*buffer).capacity < bytes {
+                AudioQueueDispose(queue, 1);
+                return;
+            }
+            ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, (*buffer).data as *mut u8, bytes as usize);
+            (*buffer).byte_size = bytes;
+            if AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null()) != 0 {
+                AudioQueueDispose(queue, 1);
+                return;
+            }
+        }
+        if AudioQueueStart(queue, ptr::null()) != 0 {
             AudioQueueDispose(queue, 1);
             return;
         }
-        ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, (*buffer).data as *mut u8, bytes as usize);
-        (*buffer).byte_size = bytes;
-        if AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null()) != 0 || AudioQueueStart(queue, ptr::null()) != 0 {
-            AudioQueueDispose(queue, 1);
-            return;
+        match repeat {
+            None => {
+                let secs = samples.len() as f64 / rate as f64;
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs + 0.25));
+            }
+            Some(stop) => {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
         }
-        let secs = samples.len() as f64 / rate as f64;
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs + 0.25));
         AudioQueueStop(queue, 1);
         AudioQueueDispose(queue, 1);
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn play_blocking(samples: &[i16], rate: u32) {
+fn play_blocking(samples: &[i16], rate: u32, repeat: Option<&AtomicBool>) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let rate_s = rate.to_string();
@@ -125,7 +189,22 @@ fn play_blocking(samples: &[i16], rate: u32) {
         };
         if let Some(mut stdin) = child.stdin.take() {
             let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            let _ = stdin.write_all(&bytes);
+            match repeat {
+                None => {
+                    let _ = stdin.write_all(&bytes);
+                }
+                Some(stop) => {
+                    // The pipe is as fast as the sound card lets it be, so this paces itself.
+                    'outer: while !stop.load(Ordering::Relaxed) {
+                        for chunk in bytes.chunks(16 * 1024) {
+                            if stop.load(Ordering::Relaxed) || stdin.write_all(chunk).is_err() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                }
+            }
         }
         let _ = child.wait();
         return;
@@ -133,4 +212,4 @@ fn play_blocking(samples: &[i16], rate: u32) {
 }
 
 #[cfg(not(unix))]
-fn play_blocking(_samples: &[i16], _rate: u32) {}
+fn play_blocking(_samples: &[i16], _rate: u32, _repeat: Option<&AtomicBool>) {}

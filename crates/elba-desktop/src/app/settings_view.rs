@@ -7,6 +7,10 @@ use iced::widget::{button, column, container, mouse_area, opaque, row, scrollabl
 use iced::{Border, Element, Length};
 
 impl Elba {
+    pub fn settings_open(&self) -> bool {
+        self.settings_open
+    }
+
     pub(super) fn settings_toggle(&mut self) {
         if self.screen == super::Screen::Vault {
             self.settings_open = !self.settings_open;

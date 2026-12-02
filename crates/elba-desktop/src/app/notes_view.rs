@@ -35,10 +35,11 @@ impl Elba {
             Section::Passwords => "New entry  \u{2318}N",
         };
         column![
-            self.nav_item("01", "PASSWORDS", Section::Passwords),
-            self.nav_item("02", "NOTES", Section::Notes),
-            self.nav_item("03", "FILES", Section::Files),
-            self.nav_item("04", "AUDIT", Section::Audit),
+            self.nav_item("01", "PASSWORDS", self.section == Section::Passwords, Message::Section(Section::Passwords)),
+            self.nav_item("02", "NOTES", self.section == Section::Notes, Message::Section(Section::Notes)),
+            self.nav_item("03", "FILES", self.section == Section::Files, Message::Section(Section::Files)),
+            self.nav_item("04", "AUDIT", self.section == Section::Audit, Message::Section(Section::Audit)),
+            self.nav_item("05", "SETTINGS", self.settings_open, Message::SettingsToggle),
             container(text("")).height(Length::Fill),
             if self.section == Section::Audit { container(text("")).height(Length::Fixed(0.0)).into() } else { self.action(new_label, Message::NewEntry, true) },
             self.action("Lock  \u{2318}L", Message::LockNow, false),
@@ -49,12 +50,11 @@ impl Elba {
         .into()
     }
 
-    fn nav_item<'a>(&self, n: &'a str, name: &'a str, s: Section) -> Element<'a, Message> {
-        let on = self.section == s;
+    fn nav_item<'a>(&self, n: &'a str, name: &'a str, on: bool, msg: Message) -> Element<'a, Message> {
         button(row![text(n).size(13).color(lav()), text(name).size(13).color(if on { a4() } else { a3() })].spacing(12))
             .width(Length::Fill)
             .padding([6, 8])
-            .on_press(Message::Section(s))
+            .on_press(msg)
             .style(move |_, status| {
                 let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {

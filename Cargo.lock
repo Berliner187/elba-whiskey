@@ -673,6 +673,7 @@ version = "0.1.0"
 dependencies = [
  "elba-core",
  "elba-platform",
+ "elba-sound",
  "getrandom 0.2.15",
  "hmac",
  "image",

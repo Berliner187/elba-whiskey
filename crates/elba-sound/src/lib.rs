@@ -9,6 +9,8 @@
 
 use std::f32::consts::TAU;
 
+pub mod party;
+
 /// Samples per second of everything rendered here.
 pub const RATE: u32 = 44_100;
 /// Nothing in the output may carry meaningful energy above this.
@@ -115,7 +117,7 @@ fn swell(out: &mut [f32], at: f32, len: f32, f: f32, amp: f32, attack: f32) {
     }
 }
 
-fn lowpass(x: &mut [f32], cutoff: f32) {
+pub(crate) fn lowpass(x: &mut [f32], cutoff: f32) {
     let rc = 1.0 / (TAU * cutoff);
     let dt = 1.0 / RATE as f32;
     let a = dt / (rc + dt);
@@ -126,7 +128,7 @@ fn lowpass(x: &mut [f32], cutoff: f32) {
     }
 }
 
-fn normalise(x: &mut [f32], peak: f32) {
+pub(crate) fn normalise(x: &mut [f32], peak: f32) {
     let m = x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     if m > 0.0 {
         let g = peak / m;

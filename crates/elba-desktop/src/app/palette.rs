@@ -26,6 +26,8 @@ pub enum Hit {
     GoFiles,
     GoAudit,
     Lock,
+    Settings,
+    Party,
     Sound(bool),
     SortBy(elba_app::settings::Sort),
     /// Percent, 0 to 100.
@@ -101,6 +103,9 @@ impl Elba {
                     }
                 }
             }
+            "party" | "rave" | "house" | "chaos" => {
+                rows.push(row_of("Party  (any key leaves)", "120 BPM", Hit::Party));
+            }
             "sort" => {
                 use elba_app::settings::Sort;
                 for m in [Sort::Name, Sort::Changed, Sort::Created] {
@@ -129,6 +134,7 @@ impl Elba {
             ("Go to notes", "\u{2318}2", "notes", Hit::GoNotes),
             ("Go to files", "\u{2318}3", "files", Hit::GoFiles),
             ("Go to audit", "\u{2318}4", "audit", Hit::GoAudit),
+            ("Settings and themes", "\u{2318},", "settings", Hit::Settings),
             ("Lock", "\u{2318}L", "lock", Hit::Lock),
         ];
         for (label, hint, word, hit) in actions {
@@ -149,7 +155,7 @@ impl Elba {
             }
             rows.extend(found);
         }
-        rows.truncate(MAX_HITS);
+        rows.truncate(if verb == "theme" { 16 } else { MAX_HITS });
         rows
     }
 
@@ -196,6 +202,14 @@ impl Elba {
             Hit::GoFiles => self.switch_section(Section::Files),
             Hit::GoAudit => self.switch_section(Section::Audit),
             Hit::Lock => return self.update(Message::LockNow),
+            Hit::Settings => {
+                self.settings_open = true;
+                return Task::none();
+            }
+            Hit::Party => {
+                self.party_start();
+                return Task::none();
+            }
             Hit::Sound(on) => self.set_sound(on),
             Hit::Volume(n) => self.set_volume(n),
             Hit::Theme(n) => self.set_theme(&n),

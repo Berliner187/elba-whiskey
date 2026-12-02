@@ -7,6 +7,7 @@ pub mod import;
 mod import_view;
 pub mod notes;
 mod notes_view;
+pub mod party;
 mod settings_view;
 pub mod palette;
 
@@ -244,6 +245,7 @@ pub struct Elba {
     refresh_note: Option<String>,
     settings: elba_app::settings::Settings,
     cmd_down: bool,
+    party: Option<party::Party>,
     /// Themes found in `themes/` next to the vault.
     custom_themes: Vec<(String, theme::Palette)>,
     /// The settings panel (⌘,).
@@ -357,6 +359,7 @@ impl Elba {
             refresh_note: None,
             settings,
             cmd_down: false,
+            party: None,
             custom_themes,
             settings_open: false,
             url_launcher: Box::new(|u| elba_app::files::launch(std::path::Path::new(u))),
@@ -776,6 +779,16 @@ impl Elba {
 
     pub fn update(&mut self, m: Message) -> Task<Message> {
         let mut task = Task::none();
+        // The show ends on any key or click (not at once: the key that started it is still
+        // being released), and what was pressed does nothing else.
+        if let Some(p) = &self.party {
+            if !matches!(m, Message::Frame(_) | Message::Poll | Message::Mods(_) | Message::CloseRequested(_)) {
+                if p.started.elapsed() > std::time::Duration::from_millis(700) {
+                    self.party_stop();
+                }
+                return Task::none();
+            }
+        }
         if !matches!(m, Message::Frame(_) | Message::Poll) {
             self.touch();
         }
@@ -1099,6 +1112,7 @@ impl Elba {
     }
 
     fn reset_session(&mut self) {
+        self.party = None;
         // Nothing secret may outlive the session: clipboard (if still ours), revealed text, data.
         self.guard.flush(self.clip.as_mut());
         self.reveal_until = None;
@@ -1298,7 +1312,7 @@ impl Elba {
             iced::window::close_requests().map(Message::CloseRequested),
         ];
         let animating = match self.screen {
-            Screen::Vault => false,
+            Screen::Vault => self.party.is_some(),
             Screen::Intro => self.intro_running(),
             _ => !logo::is_done(self.logo_t()),
         };
@@ -1330,7 +1344,13 @@ impl Elba {
             Screen::Migrate => self.view_migrate(),
             Screen::Vault => self.view_vault(),
         };
-        let body = if self.screen == Screen::Vault { self.settings_view(self.palette_view(body)) } else { body };
+        let body = if self.screen == Screen::Vault && self.party.is_some() {
+            self.party_view()
+        } else if self.screen == Screen::Vault {
+            self.settings_view(self.palette_view(body))
+        } else {
+            body
+        };
         container(column![body, self.status_line()])
             .width(Length::Fill)
             .height(Length::Fill)

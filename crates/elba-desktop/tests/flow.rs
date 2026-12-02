@@ -1599,3 +1599,36 @@ fn a_bitwarden_json_dropped_on_the_list_imports_with_folder_tags_and_the_origina
     settle(&mut app, |a| a.detail_service() == Some("Coinkeeper"));
     shot(&app, "detail-imported-dates");
 }
+
+#[test]
+fn the_party_runs_a_loop_and_any_key_leaves_it() {
+    let (_d, mut app, _) = unlocked();
+    // Not in the list of commands, but it is there when asked for.
+    assert!(!app.palette_rows("").iter().any(|r| r.label.contains("Party")));
+    run_palette(&mut app, "party");
+    assert!(app.party_running());
+    // The key that started it is still being released: that does not end it.
+    let _ = app.update(Message::Activity);
+    assert!(app.party_running());
+    let t0 = Instant::now();
+    for (name, secs) in [("post", 3.0), ("hello", 9.0), ("logo", 17.0), ("terminal", 23.0), ("spectrum", 36.0), ("spectrum-logo", 40.0), ("credits", 53.0)] {
+        let _ = app.update(Message::Frame(t0 + Duration::from_secs_f32(secs)));
+        shot(&app, &format!("party-{name}"));
+    }
+    assert!(app.party_text(53.0).contains("Berliner187"));
+    std::thread::sleep(Duration::from_millis(800));
+    let _ = app.update(Message::Activity);
+    assert!(!app.party_running());
+    assert_eq!(app.status_text(), Some("Party over."));
+}
+
+#[test]
+fn settings_is_the_fifth_item_and_in_the_palette_list() {
+    let (_d, mut app, _) = unlocked();
+    assert!(app.palette_rows("").iter().any(|r| r.label.contains("Settings")));
+    assert!(app.palette_rows("theme").iter().any(|r| r.label.starts_with("Theme Phosphor")));
+    assert!(!app.settings_open());
+    let _ = app.update(Message::SettingsToggle);
+    assert!(app.settings_open());
+    shot(&app, "settings-from-nav");
+}
