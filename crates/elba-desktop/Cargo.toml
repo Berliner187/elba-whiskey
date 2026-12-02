@@ -1,0 +1,31 @@
+[package]
+name = "elba-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Elba 3.x desktop app (Iced, software renderer)"
+license = "MIT"
+publish = false
+rust-version = "1.88"
+
+[lib]
+name = "elba_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "elba-desktop"
+path = "src/main.rs"
+
+[dependencies]
+elba-core = { path = "../elba-core" }
+elba-app = { path = "../elba-app" }
+elba-platform = { path = "../elba-platform" }
+zeroize = "1"
+# Software renderer (tiny-skia): fewer dependencies, no GPU driver in the attack surface.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["x11"] }
+
+[dev-dependencies]
+iced_test = "0.14"
+tempfile = "=3.10.1"

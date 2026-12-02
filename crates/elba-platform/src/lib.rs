@@ -6,7 +6,9 @@
 //! - there is no network code here or anywhere else in Elba.
 #![deny(unsafe_code)]
 
+pub mod clipboard;
 pub mod fs;
 pub mod hardening;
 pub mod osstr;
 pub mod paths;
+pub mod screen;

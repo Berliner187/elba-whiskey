@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "Elba: everything that differs between operating systems"
 license = "MIT"
+publish = false
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Apple bindings (already in the tree through the window toolkit, so no new maintainers).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSObject", "NSEnumerator"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSApplication", "NSWindow", "NSResponder"] }

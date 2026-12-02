@@ -1,5 +1,5 @@
 //! Time-based security rules. No clocks inside: callers pass `now`, tests pass fake times.
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Lock after a period without activity. `None` limit = never.
 #[derive(Debug, Clone)]
@@ -35,15 +35,32 @@ impl IdleLock {
     }
 }
 
-/// The system clipboard as the clipboard guard needs it. The real implementation lives in
-/// `elba-platform` (native API, concealed from clipboard history); tests use a fake.
-pub trait Clipboard {
-    /// Put a secret on the clipboard. Returns a token that identifies this exact content
-    /// (the OS change counter).
-    fn set_secret(&mut self, text: &str) -> Result<u64, String>;
-    /// Clear the clipboard only if its content is still the one identified by `token`.
-    /// Must never wipe something the user copied afterwards.
-    fn clear_if_unchanged(&mut self, token: u64);
+pub use elba_platform::clipboard::Clipboard;
+
+/// Notices that the machine slept. The monotonic clock (what idle timers use) does not tick
+/// while a laptop sleeps, so an idle lock alone would leave a closed laptop unlocked after it
+/// wakes. The wall clock does jump. If it moved much further than the monotonic clock since
+/// the last check, we slept (or somebody changed the clock; locking is the safe answer then).
+#[derive(Debug)]
+pub struct SleepDetector {
+    wall: SystemTime,
+    mono: Instant,
+    slack: Duration,
+}
+
+impl SleepDetector {
+    pub fn new(wall: SystemTime, mono: Instant) -> SleepDetector {
+        SleepDetector { wall, mono, slack: Duration::from_secs(5) }
+    }
+
+    /// Call regularly (about once a second) with the current times.
+    pub fn slept(&mut self, wall: SystemTime, mono: Instant) -> bool {
+        let wall_d = wall.duration_since(self.wall).unwrap_or_else(|e| e.duration()); // backwards jump counts too
+        let mono_d = mono.saturating_duration_since(self.mono);
+        self.wall = wall;
+        self.mono = mono;
+        wall_d > mono_d + self.slack
+    }
 }
 
 /// Copy a secret, then clear it after a delay, unless the clipboard has been taken over.
@@ -167,6 +184,27 @@ mod tests {
         cb.user_copies("other");
         g.flush(&mut cb);
         assert_eq!(cb.content, "other");
+    }
+
+    #[test]
+    fn sleep_is_seen_as_wall_clock_running_ahead_of_the_monotonic_one() {
+        let (w0, m0) = (SystemTime::now(), Instant::now());
+        let mut d = SleepDetector::new(w0, m0);
+        // a normal second: both clocks agree
+        assert!(!d.slept(w0 + Duration::from_secs(1), m0 + Duration::from_secs(1)));
+        // lid closed for 8 hours: wall +8h, monotonic +1 s
+        assert!(d.slept(w0 + Duration::from_secs(8 * 3600), m0 + Duration::from_secs(2)));
+        // and it re-arms: the next normal tick is fine
+        assert!(!d.slept(w0 + Duration::from_secs(8 * 3600 + 1), m0 + Duration::from_secs(3)));
+        // a slow tick (busy machine) within the slack is not a sleep
+        assert!(!d.slept(w0 + Duration::from_secs(8 * 3600 + 5), m0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn clock_set_backwards_also_counts() {
+        let (w0, m0) = (SystemTime::now(), Instant::now());
+        let mut d = SleepDetector::new(w0 + Duration::from_secs(10_000), m0);
+        assert!(d.slept(w0, m0 + Duration::from_secs(1)));
     }
 
     #[test]

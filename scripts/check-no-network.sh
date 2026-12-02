@@ -18,14 +18,20 @@ if grep -rEn 'std::net|TcpStream|UdpSocket|TcpListener|libc::(socket|connect|get
   cat /tmp/net-hits >&2
   exit 1
 fi
-# Strongest check, on the real binary (Linux): it may use a local socketpair (the terminal
-# library uses one for signals) but must not import anything that can open a connection.
+# Strongest check, on the real binary: it may use a local socketpair (the terminal library
+# uses one for signals) but must not import anything that can open a connection.
+# Linux: ELF dynamic symbols. macOS: Mach-O undefined symbols (leading underscore).
 if [ "${1:-}" != "" ]; then
   if ! command -v nm >/dev/null 2>&1; then
     echo "nm not found; cannot inspect $1" >&2
     exit 1
   fi
-  bad=$(nm -D --undefined-only "$1" | awk '{print $2}' | sed 's/@.*//' | grep -E '^(socket|connect|bind|listen|accept|accept4|getaddrinfo|gethostbyname|gethostbyname2|getnameinfo)$' || true)
+  if [ "$(uname)" = "Darwin" ]; then
+    syms=$(nm -u "$1" | awk '{print $NF}')
+  else
+    syms=$(nm -D --undefined-only "$1" | awk '{print $2}')
+  fi
+  bad=$(echo "$syms" | sed 's/^_//; s/@.*//' | grep -E '^(socket|connect|bind|listen|accept|accept4|getaddrinfo|gethostbyname|gethostbyname2|getnameinfo)$' || true)
   if [ -n "$bad" ]; then
     echo "the binary imports networking functions:" >&2
     echo "$bad" >&2

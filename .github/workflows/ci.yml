@@ -26,6 +26,11 @@ jobs:
         run: cargo test --workspace --locked
       - name: Self-test of the cryptographic primitives
         run: cargo run --locked -q -p elba-cli -- --selftest
+      - name: Desktop binary has no networking imports (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked -p elba-desktop
+          sh scripts/check-no-network.sh target/release/elba-desktop
       - name: Clippy (correctness lints are errors)
         run: cargo clippy --workspace --all-targets --locked -- -A clippy::all -D clippy::correctness
 
