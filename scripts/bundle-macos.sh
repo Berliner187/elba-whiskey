@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.."
 [ "$(uname)" = "Darwin" ] || { echo "This script builds the macOS app and must run on a Mac." >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || { echo "Rust is not installed: https://rustup.rs" >&2; exit 1; }
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/elba-desktop/Cargo.toml | head -1)
+# ELBA_VERSION overrides the number from Cargo.toml (the release workflow passes the tag).
+VERSION=${ELBA_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/elba-desktop/Cargo.toml | head -1)}
+VERSION=${VERSION#v}          # tag v3.0.0-alpha.1 -> 3.0.0-alpha.1 (the file name)
+PLIST_VERSION=${VERSION%%-*}  # 3.0.0 (macOS wants digits and dots in Info.plist)
 OUT=dist
 APP="$OUT/Elba.app"
 rm -rf "$APP"
@@ -25,7 +28,7 @@ else
   cp target/release/elba-desktop "$APP/Contents/MacOS/Elba"
 fi
 
-sed "s/@VERSION@/$VERSION/g" assets/macos/Info.plist > "$APP/Contents/Info.plist"
+sed "s/@VERSION@/$PLIST_VERSION/g" assets/macos/Info.plist > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 # Icon: one 1024 px picture becomes the whole .icns set.

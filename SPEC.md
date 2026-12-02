@@ -220,7 +220,7 @@ crates/
 
 - Версия индекса: поле `format: u16` в корне индекса. v1 — текущий; v2 — новый.
 - Содержимое записи: первый байт — версия схемы записи, дальше postcard. Декодер знает все прошлые версии и поднимает их до текущей в памяти.
-- `Credential v2`: service, login, password, url, notes, **totp** (секрет + параметры), **custom fields** (имя, значение, флаг «скрытое»), **история паролей** (последние N с датами), **избранное**.
+- `Credential v2`: service, login, password, url, notes, **totp** (секрет + параметры), **custom fields** (имя, значение, флаг «скрытое»), **история паролей** (последние 5 с датами), **избранное**.
 - Теги на уровне `Item` уже есть, начинаем ими пользоваться.
 - Миграция v1 → v2 при первом открытии в 3.x: резервная копия → перезапись индекса → проверка открытием → сообщение пользователю. Старый CLI 2.x открыть v2 не сможет — об этом предупреждаем до миграции.
 - Тесты: открыть v1-фикстуру, мигрировать, сравнить содержимое, повредить копию — убедиться, что откат работает.
@@ -307,7 +307,7 @@ crates/
 
 ### 8.2 Сплэш и первое впечатление
 
-- **Первый запуск** (~4–6 с, пропуск любой клавишей): тёмный экран → точечная сетка проявляется → лазер рисует ASCII-логотип (как в CLI) → короткая «вспышка» (не буквальная: волна яркости по символам, кратковременный bloom, hex-поток рассыпается и собирается в пиксельный заголовок) → построчно печатаются четыре строки `ELBA/SAY ~E` → плавный переход к созданию хранилища. Под это свой звуковой ряд (8.8).
+- **Первый запуск** (~4–6 с, пропуск любой клавишей): тёмный экран → **лазер рисует `HELLO`, пауза, `HELLO` стирается слева направо** (сделано, в CLI и десктопе) → лазер рисует ASCII-логотип (как в CLI) → короткая «вспышка» (не буквальная: волна яркости по символам, кратковременный bloom, hex-поток рассыпается и собирается в пиксельный заголовок) → построчно печатаются четыре строки `ELBA/SAY ~E` → плавный переход к созданию хранилища. Под это свой звуковой ряд (8.8).
 - **Последующие запуски** (≤1,2 с, не блокирует ввод): лазерная отрисовка логотипа в ускоренном варианте и мягкий эмбиент-аккорд, поле пароля активно сразу.
 - После ввода пароля, пока идёт Argon2: hex-поток и строка `deriving key…` с реальным временем. Ожидание превращается в часть ритуала.
 - Настройки: сплэш полный / короткий / выкл; звук вкл / выкл.
@@ -324,7 +324,7 @@ crates/
 - CRUD, поиск, сортировка, теги, избранное.
 - Генератор: длина, наборы символов (как `gen.rs`), плюс режим парольной фразы (слова из встроенного словаря).
 - TOTP (RFC 6238): ввод секрета, импорт `otpauth://`, распознавание QR из картинки (перетащить скриншот) — чистый Rust. Показ кода с таймером.
-- История паролей записи (последние 10).
+- История паролей записи: последние 5, у каждого дата и время замены (локальное время машины). Показ и копирование по строкам, пароль скрыт, показ 10 с.
 - Кастомные поля, в том числе скрытые.
 - Копирование — по правилам S12–S16. Показ — по S8.
 
@@ -432,11 +432,17 @@ crates/
 
 ## 11. Выбор GUI-фреймворка
 
-- **По умолчанию: Iced.** Чистый Rust, архитектура «сообщение → обновление → вид» ложится на `elba-app`, кастомная отрисовка, перерисовка по событию.
-- **Запасной: Slint.**
-- Перед этапом 3 — короткий спайк (1–2 дня) по критериям: ввод текста (кириллица, выделение, undo) для редактора заметок; кастомная отрисовка пиксельного шрифта и hex-потока; защита окна от захвата и нативное меню через платформенный слой; размер бинаря и память; простой без CPU. Решение фиксируется в журнале.
+**Решено 2026-12-02: Iced 0.14 (MIT), программный рендерер `tiny-skia`, без `wgpu`.**
 
----
+Что проверено спайком в контейнере (Linux): окно с полем ввода собирается; 110 крейтов на Linux и 107 на macOS (расчёт дерева для `aarch64-apple-darwin`); нет tokio, HTTP, TLS, mio, socket2; бинарь окна с тремя шрифтами 5,8 МБ. Сокетные функции в Linux-бинаре приходят из `x11rb` (клиент X-сервера), в macOS-дереве его нет. Проверка macOS-бинаря делается на Mac: `sh scripts/check-no-network.sh target/release/elba-desktop`.
+
+Почему не Slint: лицензия. Slint — GPLv3 (бинарь обязан быть GPLv3), либо royalty-free с обязательным показом атрибуции Slint, либо платная. Для MIT-проекта Iced чище.
+
+Почему `tiny-skia`: меньше зависимостей, нет GPU-драйвера в поверхности атаки, для почти статичного интерфейса хватает. Если анимации (hex-поток) будут дёргаться, вернёмся к `wgpu` отдельным решением.
+
+Что **не** проверено спайком (нужен Mac): ввод кириллицы с реальной раскладкой, IME, нативное меню, `EnableSecureEventInput`, исключение окна из захвата экрана, энергопотребление в простое, холодный старт.
+
+Требование: Rust 1.88 или новее (`rustup update`).
 
 ## 12. План этапов
 
@@ -458,6 +464,7 @@ crates/
 **Факт на 2026-12-02.**
 - Проверено на Linux: ядро 37 тестов (включая миграцию настоящего v1-файла и восстановление после сбоя), устойчивость 3, платформа 2, CLI 72. Компиляция под `x86_64-pc-windows-gnu` (библиотеки, бинарь, тесты) проходит.
 - **Не проверено:** запуск на macOS и Windows, CI ни разу не запускался. Критерий «зелёно на трёх ОС» ещё не выполнен, его закроет первый прогон CI и `cargo test` на Mac.
+- **Первый прогон CI (2026-12-02):** macOS и Ubuntu зелёные. `supply-chain` упал на `cargo audit`: `tar 0.4.40` с двумя уязвимостями, исправлено. Windows `cargo test` упал, причина не установлена (логи GitHub доступны только залогиненным), гипотеза — обязательная блокировка файла на Windows делает недоступным чтение открытого хранилища, на котором построены некоторые тесты. Не проверено: `cargo deny` (не запускался из-за раннего падения; лицензии, отозванные версии и уязвимости проверены вручную).
 - Windows: нет защиты от дампов памяти, нет буфера обмена в CLI, RAM-сессий нет, тесты архивов отключены (`cfg(unix)`).
 - Фаззинг: пока детерминированные рандомизированные тесты (`tests/robust.rs`). Настоящий `cargo fuzz` нужен nightly, остаётся в плане.
 - Формат: старый CLI 2.x не откроет v2. Бэкап `*.v1.bak` содержит старый пароль и старый формат.
@@ -470,18 +477,116 @@ crates/
 
 **Факт на 2026-12-02 (Linux):** `elba-app` — 5 тестов политик и 11 тестов движка (6 прогонов подряд без сбоев), включая: отправка команды `Unlock` занимает <20 мс при реальном KDF, автоблокировка по таймеру, `Touch` её откладывает, миграция настоящего v1-файла, второй движок получает `Locked`. Реальный буфер обмена пока не подключён (интерфейс `Clipboard` и фейк в тестах), он делается на этапе 3. Не проверено на macOS.
 
-### Этап 3 — Каркас десктопа (macOS) `[ ]`
+### Этап 3 — Каркас десктопа (macOS) `[~]`
 - Спайк Iced/Slint, решение в журнале.
 - Окно, токены темы, шрифты, пиксельные глифы.
 - Создание и открытие хранилища, короткий сплэш v0, список паролей, автоблокировка (S19), нативный буфер (S12, S13, S15), защита окна (S17), Secure Input (S10).
 
 **Готово, когда:** на Mac открывается хранилище из CLI, видны пароли, копирование соблюдает S13/S15, окно не видно на скриншоте, в простое CPU ~0%.
 
-### Этап 4 — Пароли полностью `[ ]`
+**Шаг 3.1 — сделан (2026-12-02), проверен только в контейнере:**
+- Крейт `elba-desktop` (Iced 0.14, tiny-skia), запуск: `cargo run --release -p elba-desktop`.
+- Экраны: создание хранилища, вход, подтверждение миграции v1→v2, хранилище (разделы, список сервисов, детали). Вход с лазерной отрисовкой логотипа. Статус-строка `ELBA/SAY ~E`.
+- Шрифт IBM Plex Mono (OFL, вшит). Палитра Delta, синий = выбранное и действие.
+- Всё через `elba-app`: вход, создание, миграция и блокировка не блокируют окно. Автоблокировка и `Cmd+L`.
+- Тесты потока (`tests/flow.rs`, 5 шт.) гоняют сообщение→обновление→кадр, включая миграцию настоящего v1-файла и автоблокировку. Скриншоты: `ELBA_SHOTS=/tmp/shots cargo test -p elba-desktop`.
+- Таймер опроса на обычном потоке (`iced::time::every` требует tokio/smol, а они тянут сокеты).
+
+**Шаг 3.2 — сделан (2026-12-02), проверен в контейнере, нативная часть только компиляцией под `aarch64-apple-darwin`:**
+- Нативный буфер (`elba-platform::clipboard`): NSPasteboard, содержимое помечено `ConcealedType` и `TransientType` (менеджеры истории его пропускают), очистка только если счётчик изменений тот же (S12–S15). На других платформах копирование честно отказывает с сообщением, а не копирует небезопасно.
+- Копирование пароля и логина (`⌘⇧C`, `⌘⇧L`, кнопки), очистка через 20 с, очистка при блокировке и закрытии окна (S16).
+- Показ пароля на 10 с (кнопка Reveal/Hide), скрывается по таймеру и при блокировке (S8).
+- Защита окна от захвата экрана: `NSWindow.sharingType = none` (S17). **Скриншоты и запись экрана окна Elba будут пустыми.** Для отладки и скриншотов: `ELBA_ALLOW_CAPTURE=1`. Настройка в интерфейсе придёт с экраном настроек.
+- Защищённый ввод (`EnableSecureEventInput`) включён, пока на экране поле пароля (S10).
+- Блокировка после сна (S19): детектор по скачку настенных часов относительно монотонных, потому что таймер простоя на macOS во сне не идёт.
+- Курсор сразу в поле ввода, поле без рамки, Enter в форме создания переходит ко второму полю.
+- Тесты окна с подменным буфером: 10 шт. Платформа: компиляция под macOS проверена, **выполнение нет**.
+
+**Проверка первого запуска без риска для данных:** `ELBA_HOME=/tmp/elba-test cargo run --release -p elba-desktop` (пустая папка = экран создания). Реальное хранилище не трогать.
+
+**Шаг 3.H — сделан (2026-12-02), проверен в контейнере:** заставка первого запуска в CLI и десктопе: лазер рисует `HELLO` (11 строк, та же высота, что у `ELBA`), пауза 0,9 с, `HELLO` стирается слева направо, затем лазер рисует `ELBA` и печатаются четыре строки `ELBA/SAY`. Любая клавиша пропускает анимацию, `Enter` на законченной заставке ведёт к созданию хранилища. Если хранилище уже есть, заставки нет. Графика и тайминги живут в одном месте (`elba-app::art`), оба фронтенда только красят клетки. Тесты: 8 в `art`, 1 новый в CLI (73), 2 новых в десктопе.
+
+**Шаг 3.3 — сделан (2026-12-02), проверен в контейнере; нативная часть только типизацией:**
+- Собственный виджет пароля `elba-desktop::secret_input` (S5, S8, S9): не хранит и не отдаёт пароль целиком, а сообщает приложению отдельные правки (`SecretEdit`). Маска всегда 8 точек, как только что-то введено; длина на экране не видна (в виджет длина вообще не передаётся, только «пусто / не пусто»). Принимает кириллицу, Backspace, Cmd+Backspace (очистить), Enter. Сочетания с Cmd/Ctrl не перехватывает (Cmd+L работает). Вставки из буфера нет.
+- Буфер `elba-app::secret::SecretBuf` (S5, P10): 256 байт резервируются один раз и не растут, удалённый символ затирается сразу, всё затирается при сбросе. Лишнее и управляющие символы отклоняются.
+- Блокировка при блокировке экрана и смене пользователя (S19): `elba-platform::screen::session_locked` (CGSession, опрос раз в секунду вместе с таймером). Тест с подменным ответом ОС.
+- `scripts/bundle-macos.sh`: `Elba.app` + иконка `.icns` из `assets/macos/icon-1024.png` + ad-hoc подпись с hardened runtime (S29) + `.dmg` + SHA-256. `UNIVERSAL=1` собирает arm64 и x86_64 вместе. Запускать на Mac.
+- Фича `advanced` у `iced` (нужна для своего виджета): новых зависимостей и записей в `Cargo.lock` нет.
+
+**Пробелы шага 3.3:**
+- Скрипт `.app`, `session_locked` и виджет на живой macOS не запускались. Для `session_locked` проверена только типизация в отдельном крейте (цель `aarch64-apple-darwin` в контейнере не ставится). Проверить руками: открыть хранилище, `Ctrl+Cmd+Q` (блокировка экрана) → вернуться: должен быть экран входа и надпись `Locked with the screen.`
+- Нативное меню macOS **не сделано**: у `winit` уже есть базовое меню (About/Hide/Quit), а пункт `File → Lock ⌘L` требует собственного Objective-C класса, который без Mac не проверить. Переносится в 3.4. Горячая клавиша `⌘L` при этом работает.
+- Остаточный риск S8 меньше, но не нулевой: оконный слой на мгновение держит каждый введённый символ в своём событии.
+- Курсор в поле не мигает (сознательно: меньше перерисовок). Выделения, перемещения курсора и вставки в поле пароля нет.
+- Иконка нарисована скриптом (`E_`); можно заменить файлом `icon-1024.png`.
+
+**Шаг 3.4 — следующий:** нативное меню macOS, экран настроек (автоблокировка, защита окна, заставка полная/короткая/выкл), мигающий курсор без лишних перерисовок, проверка на железе.
+
+**Пробелы шага 3.2:**
+- Блокировка по сну срабатывает по таймеру раз в секунду: после пробуждения содержимое может быть видно до секунды.
+- Блокировка экрана без сна (Ctrl+Cmd+Q) пока не ловится.
+- Реальное поведение NSPasteboard, `sharingType` и Secure Input на живой macOS не проверено. Проверить руками: скопировать пароль и посмотреть историю буфера в менеджере (Maccy и т.п.); попробовать снять скриншот окна.
+
+**Известные пробелы шага 3.1:**
+- Пароль не копируется и не показывается: простого буфера (`iced::clipboard`) сознательно нет, он нарушил бы S12–S16.
+- S9 (длина пароля): поле — окно фиксированной ширины в 12 символов поверх `secure(true)`. Пароль длиннее 12 символов длину не раскрывает, короче — раскрывает. Полноценная маска — собственный виджет, шаг 3.3.
+- Остаточный риск S8: `text_input` отдаёт приложению каждое состояние поля как новую `String`, и промежуточные копии не затираются. Закрывается только собственным виджетом (шаг 3.3). Итоговый пароль сразу переносится в `Zeroizing`.
+- Нет измерителя стойкости пароля при создании, нет сплэша первого запуска (этап 8), нет звука.
+- macOS не проверена вовсе.
+
+### Этап 4 — Пароли полностью `[~]`
 CRUD, генератор, парольные фразы, TOTP + QR, теги, избранное, история, кастомные поля, палитра команд, командная строка. Touch ID — спайк и реализация, если позволяет подпись (8.7).
 
-### Этап 5 — Заметки `[ ]`
-Редактор в духе Apple Notes, лёгкий Markdown, поиск, теги, автосохранение.
+**Шаг 4.1 + 4.2 + история — сделан (2026-12-02), проверен в контейнере (Linux), на macOS не запускался:**
+- Раздел `passwords/` в десктопе: создание, правка и удаление записи (с подтверждением), теги, избранное (★, в списке первым), кастомные поля (до 12, можно скрыть), заметки, поиск по имени и тегам без учёта регистра, в том числе кириллица. Горячие клавиши: `⌘N` новая, `⌘F` поиск, `⌘S` сохранить, `Esc` отмена, `⌘⌫` удалить.
+- **История паролей: последние 5, у каждого дата и время замены.** Смена пароля кладёт прежний в историю, сохранение без смены пароля ничего не добавляет. В деталях у каждой строки кнопки `Show` (10 с) и `Copy` (с очисткой буфера, как у обычного пароля). Было 10, теперь 5 (`HISTORY_MAX`); у существующих записей лишнее уйдёт при следующей смене пароля.
+- Генератор в `elba-app::generator`, общий для CLI и десктопа: пароль (длина 4–128, наборы a-z, A-Z, 0-9, символы) и **парольная фраза** из EFF Large Wordlist (7776 слов, ≈12,9 бит на слово; по умолчанию 6 слов ≈ 77 бит). Рядом показана оценка стойкости в битах. Сгенерированное значение видно в форме 10 с.
+- Словарь: список EFF взят из пакета `diceware`, сверен со вторым независимым пакетом (`xkcdpass`): списки совпали, 7776 уникальных слов. Лицензия CC BY 3.0 US, атрибуция в `README.md` и `crates/elba-app/src/data/ATTRIBUTION.txt`. Сайт EFF из контейнера недоступен.
+- Теги хранятся в зашифрованном индексе (`Vault::set_tags`, `Command::SetTags`). Избранное зеркалится в служебный тег `★`, чтобы список мог показывать и сортировать его без расшифровки каждой записи.
+- Даты в локальном часовом поясе (`elba-platform::time`, `localtime_r`; на Windows пока UTC).
+- Пароль в форме вводится тем же виджетом, что и мастер-пароль (маска из 8 точек).
+- Окно по умолчанию 1200×720.
+
+**Пробелы шага 4.1/4.2:**
+- Значения скрытых кастомных полей и заметки вводятся обычными полями `iced`: промежуточные копии строк в памяти не затираются (как было с мастер-паролем до 3.3). Для самих паролей это решено виджетом, для этих полей нет. Остаточный риск, решить можно в 4.4.
+- Заметки в редакторе записи однострочные в списке деталей (в форме многострочные).
+- CLI: три теста генератора переехали в `elba-app` (в CLI 70 вместо 73). Теги и избранное в CLI не появились.
+- Не проверено на Mac: ввод кириллицы в поля формы с живой раскладкой, ⌘-сочетания, перенос фокуса.
+- Нет: палитра `⌘K`, командная строка (4.4), Touch ID.
+
+**Шаг 4.3 — TOTP и QR — сделан (2026-12-02), проверен в контейнере (Linux), на macOS не запускался:**
+- `elba-app::totp`: коды RFC 6238 (SHA-1/256/512, 6–8 цифр, период 1–3600 с), base32, ссылки `otpauth://totp/...`, **экспорт Google Authenticator** `otpauth-migration://` (protobuf разбирается вручную, без новых библиотек). Счётчиковые (HOTP) и MD5 пропускаются с пометкой. Ошибки не содержат секрета.
+- `elba-app::qr`: QR из PNG (`png` + `rqrr` без `image`). Лимиты: файл до 16 МиБ, до 40 млн пикселей. Читается в отдельном потоке.
+- Окно: в форме записи поле «2FA» (ключ или ссылка, маскируется; подсказка, что распознано, или причина ошибки; кнопка remove). В деталях код вида `123 456`, секунды до смены и полоса, последние 5 с красным. `Copy code` и `⌘⇧O` (через тот же буфер с очисткой через 20 с).
+- **Перетащить PNG с QR на окно:** в форме подставляет ключ (и пустые «сервис» и «логин»); в списке создаёт по записи на каждый аккаунт (пароль пустой). Экспорт Google с несколькими аккаунтами в форму не принимается, только в список.
+- Проверка: вектора RFC 6238 для всех трёх хэшей (по 6 моментов), независимая сверка с Python (`hmac`), QR-фикстуры сделаны Python `qrcode` (в том числе «скриншот» 1800×1000 RGBA с шумом), экспорт Google собран вручную в Python, обрезанные и битые входы не паникуют, огромная картинка отклоняется. 15 тестов ядра, 5 тестов формы, 8 сквозных.
+- Зависимости (подтверждены): `hmac`, `sha1`, `sha2`, `png`, `rqrr` (тянет `lru`, `g2p`; сети нет, `check-no-network.sh` проходит). S1 не затронут.
+
+**Пробелы шага 4.3:**
+- Только PNG (скриншот macOS ⌘⇧4 — PNG). JPEG и фото с телефона не читаются; сообщение об этом выводится.
+- Ключ 2FA в форме вводится обычным полем `iced` (с маской): остаточные копии в памяти, как у скрытых полей.
+- Код виден в деталях постоянно (как в Apple Passwords); окно скрыто от записи экрана.
+- CLI: 2FA нет. Перетаскивание и `⌘⇧O` не проверены на Mac.
+- Нет: палитра `⌘K`, командная строка (4.4), Touch ID.
+
+**Шаг 4.3b — правки по обратной связи (2026-12-02):** поле пароля в форме записи теперь с рамкой, подсказкой «type, or press Generate» и синей рамкой при фокусе (раньше пустое поле было невидимым, и после клика на «Generate» было не понятно, куда идёт ввод). В деталях копирование кнопками `Copy` у значений в одну колонку, `Show 10 s` у пароля, главная кнопка одна: `Edit`. В форме подпись «Generator», подписи Notes и 2FA по верхнему краю. Вставки в поле пароля по-прежнему нет (решение владельца 2026-12-02: оставить ради безопасности; пароли переносятся импортом, этап 7).
+
+**Шаг 4.4 (часть) — палитра команд (2026-12-02):** `⌘K` открывает окно поиска по записям и заметкам и по действиям; стрелки и Enter, Esc закрывает. Понимает команды: `new` (новый пароль), `note` (новая заметка), `gen 24` (сделать пароль и скопировать, нигде не сохраняется), `find github` (фильтр в паролях), `lock`. Это же заменяет командную строку из 8.1 на этом этапе (отдельной строки `ELBA/PASSWORDS ~E █` внизу нет). Не сделано в 4.4: безопасные поля для скрытых значений и ключа 2FA (остаточный риск как был), Touch ID.
+
+### Этап 5 — Заметки `[~]` (сделан в десктопе 2026-12-02, на Mac не запускался)
+- Раздел `NOTES` в боковой колонке (`⌘2`, пароли `⌘1`). Список: закреплённые (▲) первыми, затем новые; под названием дата и теги. Поиск по названию и тегам (кириллица тоже).
+- Редактор без режимов и без кнопки «Сохранить»: пишешь, заметка сохраняется сама через 0,9 с после последней клавиши, сразу при переходе на другую заметку или раздел, при блокировке (экрана, сна, вручную) и при закрытии окна. `⌘S` сохраняет немедленно. В подвале «saving... / saved», слова и символы.
+- Первая строка — заголовок. Пустая новая заметка не создаётся.
+- Markdown (`elba_app::markdown`, правила отдельно от рисования, 9 тестов): заголовки, **жирный**, *курсив*, `код`, ссылки (адрес всегда виден), цитаты, списки, нумерация, чек-листы, блоки кода, линия. Стили применяются прямо в тексте, маркеры приглушены. Enter продолжает список и нумерацию, на пустом пункте закрывает список; `⌘Enter` переключает чек-бокс. Редактор умеет менять цвет и жирность, но не размер, поэтому заголовок жирный и цветной, а не крупнее.
+- Закрепление и теги хранятся в зашифрованном индексе (служебный тег `▲`, как `★` у избранного).
+- Удаление с подтверждением.
+
+**Пробелы шага 5:**
+- Поиска по тексту заметок нет: только по названию и тегам (текст зашифрован и читается по одной заметке).
+- Копия текста в редакторе `iced` не затирается при закрытии заметки (как у заметок записи паролей).
+- Если новая заметка сохраняется в тот момент, когда сразу открывают другую, дозапись последних символов теряется (окно в доли секунды).
+- Нет: курсивного начертания (шрифта нет), таблиц, картинок в заметках, закрытия `Tab` отступом.
+- Не проверено на Mac: IME, раскладки, перенос фокуса, поведение `⌘Enter` и `⌘K`.
 
 ### Этап 6 — Файлы `[ ]`
 Импорт и экспорт, прогресс, встроенные просмотрщики, RAM-сессия на macOS проверена на железе (P11), честные формулировки (P12).
@@ -493,7 +598,7 @@ CRUD, генератор, парольные фразы, TOTP + QR, теги, и
 Полный сплэш первого запуска, короткий сплэш, звуковой набор, Reduce Motion, пустые состояния, микроанимации.
 
 ### Этап 9 — Поставка macOS → Windows → Linux `[ ]`
-DMG и инструкция Gatekeeper, затем платформенный слой и сборки Windows, затем Linux. Подписи minisign.
+DMG и инструкция Gatekeeper, затем Linux. **Windows последним** (решение владельца 2026-12-02): платформенный слой, блокировка файлов, тесты, Windows Hello. Подписи minisign.
 
 ### Этап 10 — Локальная нейросеть `[ ]`
 По разделу 8.9, только после стабильного 3.0.
@@ -532,19 +637,100 @@ DMG и инструкция Gatekeeper, затем платформенный с
 | 2026-12-01 | Без Apple Developer, ad-hoc подпись | владелец согласен на ручной обход Gatekeeper |
 | 2026-12-02 | Этап 2 сужен: `elba-app` строится для десктопа, TUI остаётся на ядре | переписывание TUI при 72 тестах даёт риск без выигрыша; дублирование логики терпимо, пока TUI не развивается |
 | 2026-12-02 | История паролей и сохранение незнакомых полей живут в движке, а не во фронтенде | иначе каждый фронтенд обязан помнить о них, и один забудет |
+| 2026-12-02 | Windows откладывается на самый конец | решение владельца: фокус на macOS |
+| 2026-12-02 | Блокировка после сна по расхождению настенных и монотонных часов | таймер простоя на macOS не тикает во сне; без этого закрытый на ночь ноутбук остался бы разблокированным |
+| 2026-12-02 | Окно скрыто от захвата экрана по умолчанию, `ELBA_ALLOW_CAPTURE=1` отключает | S17; цена: владельцу нужна переменная, чтобы делать скриншоты |
+| 2026-12-02 | Копирование без безопасного буфера отказывает вслух | лучше ошибка, чем пароль в истории буфера |
+| 2026-12-02 | `tar` обновлён до >=0.4.45 (RUSTSEC-2026-0067/0068) | CI нашёл уязвимости. Мы не вызываем уязвимые функции (распаковка ручная, симлинки отвергаются), но обновление обязательно. Диапазон версий вместо точного пина |
+| 2026-12-02 | CI на Windows не блокирует, пока Windows второстепенен | тесты падают, причина вероятно в обязательной блокировке файла (тесты читают открытое хранилище); логи нужны, чинится на этапе 9 |
+| 2026-12-02 | Все крейты `publish = false`, в `deny.toml` `allow-wildcard-paths` | не публикуем на crates.io; пути между крейтами не считаются «wildcard» |
+| 2026-12-02 | Iced 0.14 + tiny-skia, не Slint, не wgpu | MIT против GPLv3/атрибуции; меньше зависимостей и поверхности атаки |
+| 2026-12-02 | Шрифт IBM Plex Mono, вшит в бинарь | владелец одобрил IBM-стиль; OFL; рендер одинаков на всех машинах |
+| 2026-12-02 | Таймер на потоке, без tokio/smol | Elba не содержит сетевого кода, а эти исполнители тянут сокеты |
+| 2026-12-02 | Копирования пароля в 3.1 нет | простой буфер нарушил бы S12–S16, нативный идёт в 3.2 |
 | 2026-12-02 | `elba-platform` — лист, ядро зависит от него | позиционный ввод-вывод нужен самому хранилищу |
 | 2026-12-02 | Версия формата в заголовке (v2) + `schema` на каждую запись | версия под MAC и AAD, дальше поля добавляются без миграции всего хранилища |
 | 2026-12-02 | Миграция только по подтверждению, с бэкапом и проверкой повторным открытием | необратимая смена формата |
 | 2026-12-02 | Список «ожидают затирания» хранится в зашифрованном индексе | сбой между коммитом и затиранием не оставляет удалённые данные |
+| 2026-12-02 | `HELLO` перед `ELBA` на первом запуске, в CLI и десктопе; графика в общем модуле `elba-app::art` | слова владельца; одна копия логотипа и таймингов вместо двух (раньше `anim.rs` и `logo.rs` дублировали логотип) |
+| 2026-12-02 | `HELLO` перерисован в 11 строк с буквой `O`, не `0` | та же высота, что у `ELBA`, нет прыжка при смене; решение по умолчанию, можно вернуть вариант из 9 строк |
+| 2026-12-02 | Собственный виджет пароля и буфер фиксированного размера вместо `text_input` | S8/S9/P10: `text_input` отдаёт каждую промежуточную версию пароля как новую `String` и показывает длину |
+| 2026-12-02 | Вставки в поле мастер-пароля нет | меньше поверхность; вернуть можно отдельным решением |
+| 2026-12-02 | Блокировка по блокировке экрана опросом CGSession, а не уведомлениями | уведомления требуют Objective-C блоков и наблюдателя, который не проверить без Mac; опрос раз в секунду простой и типизируется |
+| 2026-12-02 | `.app` собирается скриптом, подпись ad-hoc + hardened runtime, иконка из одного PNG | нет Apple Developer; всё делается штатными `sips`, `iconutil`, `codesign`, `hdiutil` |
+| 2026-12-02 | История паролей: последние 5 (было 10) с датой и временем замены | слова владельца; `HISTORY_MAX = 5` |
+| 2026-12-02 | Словарь парольных фраз: EFF Large Wordlist, 7776 слов, CC BY 3.0 US | выбор владельца; стандартный diceware-список, атрибуция в README |
+| 2026-12-02 | Избранное зеркалится в служебный тег `★` | список показывает имя и теги без расшифровки записей; иначе пришлось бы открывать каждую |
+| 2026-12-02 | Генератор перенесён в `elba-app`, CLI берёт его оттуда | одна копия вместо двух |
+| 2026-12-02 | Новые зависимости для TOTP (`hmac`, `sha1`, `sha2`) не меняют S1 | HMAC-SHA1 — часть протокола RFC 6238 (код входа), а не примитив хранилища; формат и шифрование хранилища не затрагиваются |
 | 2026-12-02 | Проверка «нет сети» на трёх уровнях: исходники, дерево зависимостей, импорты бинаря | `mio` с `net` попадает через `crossterm`, поэтому одного дерева мало; допускается только локальный `socketpair` |
 
 ---
 
 ## 15. Открытые вопросы
 
-- `[ ]` Шрифт моно (JetBrains Mono / IBM Plex Mono) и текстовый шрифт для заметок — на этапе 3.
+- `[x]` Шрифт моно: IBM Plex Mono (решено 2026-12-02, можно заменить). Шрифт для заметок — этап 5.
 - `[ ]` Работает ли Touch ID с Keychain-политикой при ad-hoc подписи — спайк на этапе 4.
 - `[ ]` Рендер PDF на чистом Rust — исследование на этапе 6.
 - `[ ]` Звук: синтез или CC0-сэмплы — этап 8.
 - `[ ]` Внешнее открытие файлов на Windows — этап 9.
 - `[ ]` Исправить текст на Behance про «asymmetric AES» (P15) — вне кода, на усмотрение владельца.
+| 2026-12-02 | Экспорт Google (protobuf) и base64 разбираются вручную, без библиотек | формат маленький и фиксированный; меньше зависимостей, ошибки без секретов |
+| 2026-12-02 | Вставки в поле пароля нет, переносить пароли импортом | решение владельца; вставка увеличивала бы поверхность атаки |
+| 2026-12-02 | Палитра `⌘K` вместо отдельной командной строки | один вход для поиска и команд; строка внизу может появиться позже |
+| 2026-12-02 | Закрепление заметки = служебный тег `▲` | как избранное у паролей, список сортируется без расшифровки |
+
+## Stage 6 — Files (done)
+
+- Section 03 FILES (⌘3, palette "files"). Drop files, archives or folders on the window: they are encrypted as they are read, one job at a time, with progress and Cancel (a cancelled import leaves nothing in the vault). Symlinks and special files are refused.
+- "Delete originals after import" is off by default; when on, originals are overwritten with zeros and unlinked. The UI says plainly that on SSD/APFS this is not a secure wipe.
+- View (text, Markdown with note styles, PNG/JPEG/GIF/WebP): decrypted into memory only, nothing touches the disk. Limits: text 4 MB, picture file 32 MB, 40 Mpx, shrunk to 2048 px for display; binary/broken files are refused with a reason.
+- Open: RAM copy (CLI mechanism), launched in the default program; "Save and close" writes changes back and wipes. Lock/close/auto-lock saves back and wipes the RAM copy.
+- Export: plain copy to ~/Downloads, never overwrites (`name (1).ext`), mode 0600.
+- Engine: ImportPath, ExportItem, ReadFile, OpenSession, SyncSession; `Engine::progress()`.
+- Known gaps: decoded picture pixels and the text viewer's buffer live in process memory and are dropped, not wiped; no file dialog (drag-and-drop only); PDF viewer not done; macOS RAM disk and drop behaviour unverified on real hardware.
+
+## Stage 7 — Import and audit (done)
+
+- Drop a `.csv` on the passwords list: wizard `ELBA/IMPORT`. Reads UTF-8 / UTF-16 (BOM), delimiters `, ; tab`, quotes, line breaks inside cells. Limits: 20 MB, 50 000 rows, 64 columns, 64 KB per cell.
+- Formats detected from the header: Bitwarden, 1Password, LastPass (secure notes skipped), KeePass/KeePassXC, Proton Pass, Dashlane, Apple/Safari, Chrome/Edge, Firefox (service from the host); any other CSV: choose the columns by hand. The format can be changed in the wizard.
+- Preview with masked passwords; entries that exist (service + login, case-insensitive) or repeat in the file are marked and skipped unless "Import duplicates too" is on. All entries are written in ONE commit (`Vault::put_inline_many`), tagged with the source (`#bitwarden`, ...). A password-change date found in the CSV is kept as the field "Password changed".
+- Afterwards: honest reminder that the CSV holds every password in the clear; optional overwrite-and-delete with the SSD/APFS caveat.
+- Section 04 AUDIT (⌘4): weak (estimate < 45 bits: length, character kinds, repeats, sequences, keyboard rows, common-password list), repeated (SHA-256 of passwords compared in memory), old (> 365 days since the password changed, by the kept CSV date or the last edit). Jump to the entry. No password in the report. No leak check (no network).
+- Parser fuzzing: deterministic random-input test in `elba-app/tests/import.rs` (4000 inputs). Not done: a `cargo-fuzz` target; the 2FA-for-similar-services heuristic of 8.11 (postponed on purpose).
+
+## Stage 8 — Sound and POST splash (done)
+
+- New crate `elba-sound`: procedural sound, synthesised in memory at the moment it is played, saved nowhere. Only bass: all energy below ~200 Hz (low-pass plus a spectrum test). Events: FirstRun, Startup, Unlock, Lock, Copy, Added, Deleted, Error, Done.
+- `elba-platform::audio::play`: macOS AudioToolbox (AudioQueue), Linux `paplay`/`aplay` through a pipe, Windows: silent. Best effort; failure is silent. No new dependencies.
+- First start of the window: `ELBA/POST REV 3.0` self-test screen (lines appear one by one, memory counter, `NETWORK NONE (BY DESIGN)`), then HELLO, the ELBA logo and the four lines. The terminal intro is unchanged (`art::cli_intro_total`).
+- Preferences in `settings.conf` next to the vault (`sound`, `splash`, `volume`); nothing secret. Palette: `sound on|off`, `splash full|short|off`. Splash applies to the logo on login; the very first start always plays the whole intro.
+- Tests: spectrum, settings file, POST lines, intro timeline, sound events, palette switches persist. Not verified here: macOS audio FFI (not compiled on Linux), how it actually sounds, Reduce Motion (not implemented).
+
+## Stage 8b — Dates, sorting, open address (done)
+
+- Entry card shows `Created` and `Changed` (local time, `2026-12-02 17:53`), taken from the vault index; no format change.
+- Passwords list: `sort name|changed|created` in the palette (⌘K), kept in `settings.conf`; favourites stay first, dates newest first, ties by name. With a date sort the list shows the date under each name; a line under the search says how it is sorted.
+- ⌘-click (Ctrl off macOS) on the address opens it in the default browser (`open` / `xdg-open`); a plain click only says how. Only `http`/`https` (a bare host gets https); `file:`, `javascript:`, spaces, control characters, > 2048 bytes are refused. Elba loads nothing itself.
+
+## Stage 8c — Themes, settings panel, disk sound, cursor (done)
+
+- Colours are read through `theme::a1()`, `bg()`, ... from one palette per thread; `theme::set` switches everything at the next redraw. 12 built-in themes: Elba (default), Light, Strawberry, Green, Ocean, Coffee, Pastel, Falcon, Cascade (accents ported from Elba 2.x, with a background and an action colour chosen for the window), Phosphor, Amber, Lisa. A test checks the contrast of text on the background for every built-in theme.
+- Own themes: `*.theme` files in the `themes` folder next to the vault (`name = ...`, then `bg a1 a2 a3 a4 mint lav blue err` as `#RRGGBB`; missing ones come from Elba; a broken file is ignored; at most 32 files of 2 KB).
+- `⌘,` opens the settings panel: theme (with colour swatches), sound, volume, splash, list order. The same in the palette: `theme`, `sound`, `volume`, `splash`, `sort`. Kept in `settings.conf` (`theme = Name`).
+- Unlock sound: a disk spinning up (low rumble that climbs and settles, a thump, a soft chord). Still bass only.
+- The status line ends with a blinking block cursor.
+- Not verified: macOS (the palette is per thread; it relies on the window drawing on the main thread), how the sounds feel, how the themes look on a real screen.
+
+## Stage 8d — Import dates, folders, Bitwarden JSON (done)
+
+- Entries imported from a file that has dates keep them as `Created` / `Changed` (Firefox `timeCreated` / `timePasswordChanged`, KeePass(XC) `Created` / `Last Modified`, Proton `createTime` / `modifyTime`, any CSV with columns like `created`, `modified`; Bitwarden JSON `creationDate` / `revisionDate`). Time with zone is read (`2023-03-19T10:23:46.013Z`, `+03:00`). A date that makes no sense (modified before created, in the future, before 1970) is replaced by the time of the import. A file with no dates (Bitwarden CSV, Chrome, 1Password, LastPass, Dashlane, Apple) gives the time of the import, as before; entries imported earlier are not changed.
+- Bitwarden JSON (unencrypted) can be dropped like a CSV: logins only (notes, cards, identities and the trash are skipped), the folder becomes a tag (`Work stuff` -> `Work-stuff`), the first address is the URL. Encrypted exports are refused with a reason. Own strict parser, no dependency; depth <= 24, wiped after use, random-damage test.
+- Core: `Vault::put_inline_many_at`; engine: `Command::ImportItems`. The vault format is unchanged.
+
+## Stage 8e — Settings in the menu, the hidden party (done)
+
+- The sidebar has a fifth item, `05 SETTINGS` (the panel of `⌘,`), and the palette lists "Settings and themes" next to Lock. `theme` in the palette lists every theme.
+- Hidden: `party` (also `rave`, `house`, `chaos`) in the palette. A looping show of 56 s (28 bars at 120 BPM): POST screen, HELLO, the ELBA logo, a DOS terminal (A>VER, A>DIR ...), a spectrum that follows the kick, a build, the credits (author and year), with the kick flashing the frame. Any key or click leaves (the first 0.7 s are ignored, so the key that started it does not end it). Locking also ends it.
+- Music: house at 120 BPM, synthesised in memory when the show starts (`elba_sound::party`; four on the floor, off-beat sub bass, dark hats, claps, stabs and an arpeggio in A minor, ducking under the kick), looped without a gap (`audio::play_loop`; macOS: two re-enqueued AudioQueue buffers, Linux: a pipe that never ends). Follows `sound off` and the volume. Not limited to the deep bass like the interface sounds (a track needs a body) but dark: nothing above a few kHz, checked by a test.
+- Not verified: how it sounds and feels; the macOS loop (type-checked only on Linux).
