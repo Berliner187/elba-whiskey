@@ -1,0 +1,61 @@
+name: release
+
+# Push a tag like v3.0.0-alpha.1 and a macOS disk image appears under Releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Build Elba.app and the disk image (arm64 + x86_64)
+        env:
+          UNIVERSAL: "1"
+          ELBA_VERSION: ${{ github.ref_name }}
+        run: sh scripts/bundle-macos.sh
+
+      - name: The app has no networking code
+        run: sh scripts/check-no-network.sh dist/Elba.app/Contents/MacOS/Elba
+
+      - name: Sign the disk image with minisign (only when a key is set)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          if [ -z "$MINISIGN_KEY" ]; then echo "No MINISIGN_KEY secret: SHA-256 only."; exit 0; fi
+          brew install minisign
+          printf '%s' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/Elba-*.dmg < /dev/null
+          rm -f "$RUNNER_TEMP/minisign.key"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Elba for macOS (Apple Silicon and Intel). Everything is local: there is no network code in the app.
+
+          **First launch.** The app is signed ad hoc, not by Apple, so macOS refuses it the first time:
+          1. Drag Elba to Applications and open it once (it will be refused).
+          2. System Settings > Privacy & Security > scroll down > "Open Anyway".
+          Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Elba.app`
+
+          **Check the download.** `shasum -a 256 Elba-*.dmg` must match the `.sha256` file. If a `.minisig` file is attached, verify it with the public key in the repository.
+          NOTES
+          PRE=""
+          case "$TAG" in *-*) PRE="--prerelease";; esac
+          gh release create "$TAG" $PRE --title "Elba $TAG" --notes-file notes.md dist/Elba-*.dmg dist/Elba-*.dmg.sha256 $(ls dist/*.minisig 2>/dev/null)
