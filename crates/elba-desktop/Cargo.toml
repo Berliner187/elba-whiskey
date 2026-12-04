@@ -1,6 +1,6 @@
 [package]
 name = "elba-desktop"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Elba 3.x desktop app (Iced, software renderer)"
 license = "MIT"

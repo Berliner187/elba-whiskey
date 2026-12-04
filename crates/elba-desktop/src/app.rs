@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod commands;
 pub mod draft;
 mod entry_view;
 pub mod files;
@@ -9,6 +10,7 @@ pub mod notes;
 mod notes_view;
 pub mod party;
 mod unlock;
+mod list_view;
 mod settings_view;
 pub mod palette;
 
@@ -39,10 +41,6 @@ use elba_platform::screen::{self, SecureInput};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-/// How long a revealed password stays on screen.
-const REVEAL_SECS: u64 = 10;
-/// How long a copied secret stays on the clipboard.
-const CLIP_SECS: u32 = 20;
 const CHAR_W: f32 = 9.6; // IBM Plex Mono advance at size 16
 const LABEL_W: f32 = 17.0 * CHAR_W + 6.0;
 /// Room for the eight mask bullets, the caret and the padding.
@@ -78,6 +76,8 @@ enum Kind {
 enum Copy {
     Password,
     Login,
+    /// The address, as it is stored.
+    Url,
     History(usize),
     /// The current one-time code.
     Totp,
@@ -107,6 +107,8 @@ enum Purpose {
     NoteTags,
     /// Reload the list and change nothing else.
     Relist,
+    Sites,
+    Merge(usize),
     ImportLogins,
     ImportRecords,
     Audit,
@@ -146,11 +148,24 @@ pub enum Message {
     SplashSet(elba_app::settings::Splash),
     /// Idle seconds before the vault locks itself; 0 = never.
     AutolockSet(u32),
+    /// Seconds a copied secret stays on the clipboard.
+    ClipSet(u32),
+    /// Seconds a shown password stays on screen.
+    RevealSet(u32),
+    DatesSet(elba_app::settings::DateFormat),
+    OldDaysSet(u32),
+    /// Open or fold one site of the list.
+    GroupToggle(String),
+    GroupSet(bool),
+    SegmentsSet(bool),
     /// A link of the About block, opened in the browser.
     LinkOpen(&'static str),
     SortSet(elba_app::settings::Sort),
     /// The address in the open entry was clicked.
     OpenUrl,
+    /// The Open button: no ⌘ needed.
+    OpenUrlNow,
+    CopyUrl,
     /// The Enter key (also counts as activity).
     Enter,
     FocusSecond,
@@ -184,6 +199,10 @@ pub enum Message {
     ImportRun,
     AuditTab(AuditTab),
     AuditOpen(ItemId),
+    /// Ask before merging the saved-twice entries of this group of the audit.
+    MergeAsk(usize),
+    MergeDo,
+    MergeCancel,
     FileToggleRemove,
     FileCancel,
     FileView,
@@ -211,6 +230,10 @@ pub struct Elba {
     busy: Option<&'static str>,
     /// The show while the vault opens (see `unlock.rs`).
     unlocking: Option<unlock::Unlocking>,
+    /// The site and login of each password entry (for folding the list by site).
+    sites: std::collections::HashMap<ItemId, elba_app::group::Site>,
+    /// The sites the user has opened in the list.
+    expanded: std::collections::HashSet<String>,
     status: Option<(String, Kind)>,
     t0: Instant,
     now: Instant,
@@ -237,6 +260,10 @@ pub struct Elba {
     import_rx: Option<import::Loading>,
     audit: Option<elba_app::audit::Report>,
     audit_tab: AuditTab,
+    /// The group of duplicates the user is being asked about.
+    merge_ask: Option<usize>,
+    /// The next audit report arrives silently (a message about a merge is on the status line).
+    audit_quiet: bool,
     palette: Option<Palette>,
     search: String,
     /// Which history row is shown in the clear, and until when.
@@ -322,7 +349,8 @@ impl Elba {
     }
 
     pub fn new(path: PathBuf, opts: EngineOptions) -> Elba {
-        Elba::with_clipboard(path, opts, Box::new(SystemClipboard), CLIP_SECS)
+        let clip_secs = elba_app::settings::Settings::load(&path.with_file_name("settings.conf")).clip_secs;
+        Elba::with_clipboard(path, opts, Box::new(SystemClipboard), clip_secs)
     }
 
     /// The clipboard is injected so tests can watch what would be copied and cleared.
@@ -357,6 +385,8 @@ impl Elba {
             import_rx: None,
             audit: None,
             audit_tab: AuditTab::Weak,
+            merge_ask: None,
+            audit_quiet: false,
             palette: None,
             search: String::new(),
             hist_shown: None,
@@ -375,6 +405,8 @@ impl Elba {
             sounds: Vec::new(),
             busy: None,
             unlocking: None,
+            sites: Default::default(),
+            expanded: Default::default(),
             status: None,
             t0: now,
             now,
@@ -477,9 +509,9 @@ impl Elba {
 
     /// A click on the address: with the command key it opens in the browser, otherwise it
     /// only says how (so a stray click never leaves the app).
-    fn open_url(&mut self) {
+    fn open_url(&mut self, button: bool) {
         let Some(c) = &self.detail else { return };
-        if !self.cmd_down {
+        if !self.cmd_down && !button {
             self.say(Kind::Info, "Hold \u{2318} and click to open the address in the browser.");
             return;
         }
@@ -540,7 +572,22 @@ impl Elba {
     }
 
     /// Change a preference and keep it in `settings.conf` next to the vault.
+    /// How long a shown password stays on screen.
+    pub(crate) fn reveal_for(&self) -> Duration {
+        Duration::from_secs(self.settings.reveal_secs as u64)
+    }
+
+    /// A day as the user chose to read it.
+    pub(crate) fn day(&self, secs: i64) -> String {
+        self.settings.dates.day(&elba_platform::time::local(secs))
+    }
+
+    pub(crate) fn day_time(&self, secs: i64) -> String {
+        self.settings.dates.day_time(&elba_platform::time::local(secs))
+    }
+
     pub(crate) fn set_settings(&mut self, s: elba_app::settings::Settings) {
+        self.guard.set_delay(s.clip_secs);
         self.settings = s;
         match self.settings.save(&self.path.with_file_name("settings.conf")) {
             Ok(()) => {}
@@ -681,6 +728,13 @@ impl Elba {
         let text: Result<Zeroizing<String>, String> = match what {
             Copy::Password => Ok(c.password.clone()),
             Copy::Login => Ok(c.login.clone()),
+            Copy::Url => {
+                if c.url.trim().is_empty() {
+                    Err("this entry has no address".to_string())
+                } else {
+                    Ok(c.url.trim().to_string())
+                }
+            }
             Copy::History(i) => c.history.get(i).map(|h| h.password.clone()).ok_or_else(|| "no such history entry".to_string()),
             Copy::Totp => c
                 .totp
@@ -691,12 +745,14 @@ impl Elba {
         .map(Zeroizing::new);
         match text.and_then(|t| self.guard.copy(self.clip.as_mut(), &t, now)) {
             Ok(()) => {
-                let msg = match what {
-                    Copy::Password => format!("Password copied. It leaves the clipboard in {CLIP_SECS} s."),
-                    Copy::Login => format!("Login copied. It leaves the clipboard in {CLIP_SECS} s."),
-                    Copy::History(_) => format!("Earlier password copied. It leaves the clipboard in {CLIP_SECS} s."),
-                    Copy::Totp => format!("Code copied. It leaves the clipboard in {CLIP_SECS} s."),
+                let what_text = match what {
+                    Copy::Password => "Password",
+                    Copy::Login => "Login",
+                    Copy::Url => "Address",
+                    Copy::History(_) => "Earlier password",
+                    Copy::Totp => "Code",
                 };
+                let msg = format!("{what_text} copied. It leaves the clipboard in {} s.", self.guard.delay_secs());
                 self.beep(elba_sound::Event::Copy);
                 self.say(Kind::Ok, msg);
             }
@@ -839,7 +895,7 @@ impl Elba {
                 self.reveal_until = if self.reveal_until.is_some() || self.detail.is_none() {
                     None
                 } else {
-                    Some(Instant::now() + Duration::from_secs(REVEAL_SECS))
+                    Some(Instant::now() + self.reveal_for())
                 };
             }
             Message::Enter if self.palette.is_some() => task = self.palette_run(None),
@@ -856,9 +912,18 @@ impl Elba {
             Message::VolumeSet(n) => self.set_volume(n),
             Message::SplashSet(m) => self.set_splash(m),
             Message::AutolockSet(n) => self.set_autolock(n),
+            Message::ClipSet(n) => self.set_clip(n),
+            Message::RevealSet(n) => self.set_reveal(n),
+            Message::DatesSet(f) => self.set_dates(f),
+            Message::OldDaysSet(n) => self.set_old_days(n),
+            Message::GroupToggle(k) => self.toggle_group(k),
+            Message::GroupSet(b) => self.set_group(b),
+            Message::SegmentsSet(b) => self.set_segments(b),
             Message::LinkOpen(u) => self.open_link(u),
             Message::SortSet(m) => self.set_sort(m),
-            Message::OpenUrl => self.open_url(),
+            Message::OpenUrl => self.open_url(false),
+            Message::OpenUrlNow => self.open_url(true),
+            Message::CopyUrl => self.copy_secret(Copy::Url),
             Message::Activity => {
                 self.unlock_skip();
                 if self.screen == Screen::Intro {
@@ -960,7 +1025,7 @@ impl Elba {
                     let generated = matches!(e, DraftEdit::Generate);
                     let refused = d.apply(e);
                     if generated {
-                        self.shown_until = Some(Instant::now() + Duration::from_secs(REVEAL_SECS));
+                        self.shown_until = Some(Instant::now() + self.reveal_for());
                     }
                     if let Some(msg) = refused {
                         self.say(Kind::Err, msg);
@@ -970,7 +1035,7 @@ impl Elba {
             Message::ShowHistory(i) => {
                 self.hist_shown = match self.hist_shown {
                     Some((n, _)) if n == i => None,
-                    _ => Some((i, Instant::now() + Duration::from_secs(REVEAL_SECS))),
+                    _ => Some((i, Instant::now() + self.reveal_for())),
                 };
             }
             Message::CopyHistory(i) => self.copy_secret(Copy::History(i)),
@@ -990,6 +1055,9 @@ impl Elba {
             Message::ImportRun => self.import_run(),
             Message::AuditTab(t) => self.audit_set_tab(t),
             Message::AuditOpen(id) => self.audit_open(id),
+            Message::MergeAsk(i) => self.merge_ask = Some(i),
+            Message::MergeCancel => self.merge_ask = None,
+            Message::MergeDo => self.merge_do(),
             Message::FileToggleRemove => self.file_toggle_remove(),
             Message::FileCancel => self.file_cancel(),
             Message::FileView => self.file_view(),
@@ -1133,6 +1201,8 @@ impl Elba {
     }
 
     fn reset_session(&mut self) {
+        self.sites.clear();
+        self.expanded.clear();
         self.party = None;
         self.unlocking = None;
         // Nothing secret may outlive the session: clipboard (if still ours), revealed text, data.
@@ -1164,6 +1234,9 @@ impl Elba {
         entries::order_by(&mut self.items, self.settings.sort);
         self.selected = None;
         self.detail = None;
+        self.sites.clear();
+        self.expanded.clear();
+        self.send(Command::Sites, Purpose::Sites);
         self.go(Screen::Vault);
         // The user's choice of the idle time (the engine starts with its own default).
         if let Some(n) = self.settings.autolock {
@@ -1224,6 +1297,7 @@ impl Elba {
             (Purpose::Relist, Reply::Items(items)) => {
                 self.items = items.into_iter().filter(|i| kept(i)).collect();
                 entries::order_by(&mut self.items, self.settings.sort);
+                self.send(Command::Sites, Purpose::Sites);
             }
             (Purpose::ImportLogins, Reply::Logins(l)) => self.import_logins(l),
             (Purpose::ImportLogins, Reply::Err(e)) => {
@@ -1235,6 +1309,21 @@ impl Elba {
                 self.import_done(n)
             }
             (Purpose::Audit, Reply::Audit(r)) => self.audit_got(r),
+            (Purpose::Merge(n), Reply::Saved(id)) => {
+                self.beep(elba_sound::Event::Done);
+                self.merge_ask = None;
+                self.audit_quiet = true;
+                self.audit_request();
+                self.send(Command::List, Purpose::Relist);
+                let name = self.items.iter().find(|i| i.id == id).map(|i| i.name.clone()).unwrap_or_default();
+                self.say(Kind::Ok, format!("Merged {n} entries into \u{ab}{name}\u{bb}."));
+            }
+            (Purpose::Merge(_), Reply::Err(e)) => {
+                self.merge_ask = None;
+                self.say(Kind::Err, e.to_string());
+            }
+            (Purpose::Sites, Reply::Sites(v)) => self.sites = v.into_iter().map(|s| (s.id, s)).collect(),
+            (Purpose::Sites, _) => {}
             (Purpose::FileImport, Reply::Imported { id, removed }) => self.file_imported(id, removed),
             (Purpose::FileImport, Reply::Err(e)) => self.file_import_failed(e),
             (Purpose::FileExport, Reply::Exported(p)) => self.file_exported(p),
@@ -1258,6 +1347,7 @@ impl Elba {
             (Purpose::Refresh(select), Reply::Items(items)) => {
                 self.items = items.into_iter().filter(|i| kept(i)).collect();
                 entries::order_by(&mut self.items, self.settings.sort);
+                self.send(Command::Sites, Purpose::Sites);
                 self.mode = Mode::View;
                 if let Some(id) = select {
                     self.selected = Some(id);
@@ -1328,6 +1418,7 @@ impl Elba {
                             ("s", false) => Some(Message::SaveEntry),
                             ("c", true) => Some(Message::CopyPassword),
                             ("l", true) => Some(Message::CopyLogin),
+                            ("u", true) => Some(Message::CopyUrl),
                             ("o", true) => Some(Message::CopyCode),
                             _ => Some(Message::Activity),
                         }

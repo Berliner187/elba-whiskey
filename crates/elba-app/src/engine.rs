@@ -72,7 +72,14 @@ pub enum Command {
     /// and the times it was created and last changed there.
     ImportItems { items: Vec<ImportItem>, tags: Vec<String> },
     /// Weak, repeated and old passwords. The report holds names, never passwords.
-    Audit,
+    /// `old_days`: a password not changed for longer than this is old.
+    Audit { old_days: u32 },
+    /// The site and the login of every password entry, for grouping the list.
+    Sites,
+    /// Join entries that are one account (same site, login and password) into `keep`: histories,
+    /// notes, one-time code, extra fields and tags are carried over, then the others are deleted.
+    /// Refused if they are not the same account.
+    Merge { keep: ItemId, remove: Vec<ItemId> },
     VerifyPassword(Zeroizing<String>),
     ChangePassword { old: Zeroizing<String>, new: Zeroizing<String>, kdf_ms: u32 },
     Shutdown,
@@ -107,6 +114,7 @@ pub enum Reply {
     Logins(Vec<(String, String)>),
     ImportedMany(usize),
     Audit(crate::audit::Report),
+    Sites(Vec<crate::group::Site>),
     Imported { id: ItemId, removed: Result<(), String> },
     Exported(PathBuf),
     Bytes(Zeroizing<Vec<u8>>),
@@ -429,12 +437,73 @@ impl State {
                 import_items(v, items, tags)
             }
             Command::ImportItems { items, tags } => import_items(v, items, tags),
-            Command::Audit => {
+            Command::Merge { keep, remove } => {
+                if remove.is_empty() || remove.contains(&keep) {
+                    return Err(Error::InvalidParams("nothing to merge"));
+                }
+                let mut k = v.get_credential(keep)?;
+                let account = |c: &Credential| (crate::group::site_key(&c.url, &c.service), c.login.trim().to_lowercase());
+                let who = account(&k);
+                let mut tags = v.info(keep)?.tags;
+                let mut others = Vec::new();
+                for id in &remove {
+                    let c = v.get_credential(*id)?;
+                    if account(&c) != who || c.password != k.password {
+                        return Err(Error::InvalidParams("these entries are not one account"));
+                    }
+                    for t in v.info(*id)?.tags {
+                        if !tags.contains(&t) {
+                            tags.push(t);
+                        }
+                    }
+                    others.push(c);
+                }
+                for c in others {
+                    for h in &c.history {
+                        if !k.history.iter().any(|x| x.password == h.password) {
+                            k.history.push(h.clone());
+                        }
+                    }
+                    let n = c.notes.trim();
+                    if !n.is_empty() && !k.notes.contains(n) {
+                        if !k.notes.trim().is_empty() {
+                            k.notes.push_str("\n\n");
+                        }
+                        k.notes.push_str(n);
+                    }
+                    if k.totp.is_none() {
+                        k.totp = c.totp.clone();
+                    }
+                    for f in &c.fields {
+                        if !k.fields.iter().any(|x| x.name == f.name) {
+                            k.fields.push(f.clone());
+                        }
+                    }
+                    k.favorite |= c.favorite;
+                }
+                k.history.sort_by(|a, b| b.replaced.cmp(&a.replaced));
+                k.history.truncate(HISTORY_MAX);
+                v.set_inline(keep, &k.encode()?)?;
+                v.set_tags(keep, &tags)?;
+                for id in remove {
+                    v.delete(id)?;
+                }
+                Ok(Reply::Saved(keep))
+            }
+            Command::Sites => {
+                let mut out = Vec::new();
+                for it in v.list().into_iter().filter(|i| i.kind == ItemKind::Credential) {
+                    let c = v.get_credential(it.id)?;
+                    out.push(crate::group::Site { id: it.id, key: crate::group::site_key(&c.url, &c.service), login: c.login.clone() });
+                }
+                Ok(Reply::Sites(out))
+            }
+            Command::Audit { old_days } => {
                 let mut all = Vec::new();
                 for it in v.list().into_iter().filter(|i| i.kind == ItemKind::Credential) {
                     all.push((it.id, it.name.clone(), it.modified, v.get_credential(it.id)?));
                 }
-                Ok(Reply::Audit(crate::audit::audit(&all, now_secs())))
+                Ok(Reply::Audit(crate::audit::audit_with(&all, now_secs(), old_days as i64)))
             }
             Command::ImportPath { path, remove_original } => {
                 let id = files::import_path(v, &path, progress)?;

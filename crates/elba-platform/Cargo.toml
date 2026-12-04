@@ -1,6 +1,6 @@
 [package]
 name = "elba-platform"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Elba: everything that differs between operating systems"
 license = "MIT"

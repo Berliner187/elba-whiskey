@@ -1,9 +1,10 @@
 [package]
 name = "elba-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
-description = "Elba 2.0 'Whiskey Uannar' - terminal front-end"
+description = "Elba terminal front-end"
 license = "MIT"
+publish = false
 
 [[bin]]
 name = "elba"

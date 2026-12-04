@@ -62,6 +62,46 @@ impl Sort {
     }
 }
 
+/// How a date is written in the lists and details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateFormat {
+    /// `2026-12-04`
+    Iso,
+    /// `4 Dec 2026`
+    Long,
+}
+
+impl DateFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            DateFormat::Iso => "iso",
+            DateFormat::Long => "long",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<DateFormat> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "iso" | "numeric" => Some(DateFormat::Iso),
+            "long" | "text" => Some(DateFormat::Long),
+            _ => None,
+        }
+    }
+
+    /// The day of a local date and time.
+    pub fn day(self, t: &elba_platform::time::DateTime) -> String {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        match self {
+            DateFormat::Iso => format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
+            DateFormat::Long => format!("{} {} {}", t.day, MONTHS[(t.month.clamp(1, 12) - 1) as usize], t.year),
+        }
+    }
+
+    /// The day and the minute.
+    pub fn day_time(self, t: &elba_platform::time::DateTime) -> String {
+        format!("{} {:02}:{:02}", self.day(t), t.hour, t.minute)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// The name of the colour theme (a built-in one or a file in `themes/`).
@@ -76,11 +116,22 @@ pub struct Settings {
     /// Idle seconds before the vault locks itself; 0 = never. `None`: the user has not chosen, the
     /// engine's default applies (5 minutes).
     pub autolock: Option<u32>,
+    /// The password list shows one row per site.
+    pub group: bool,
+    /// The password list has titles (letters, ages) between its rows.
+    pub segments: bool,
+    /// Seconds a copied secret stays on the clipboard.
+    pub clip_secs: u32,
+    /// Seconds a shown password stays on screen.
+    pub reveal_secs: u32,
+    pub dates: DateFormat,
+    /// Days after which the audit calls a password old.
+    pub old_days: u32,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { sound: true, splash: Splash::Short, volume: 0.8, sort: Sort::Name, theme: "Elba".to_string(), unlock_ms: 1200, autolock: None }
+        Settings { sound: true, splash: Splash::Short, volume: 0.8, sort: Sort::Name, theme: "Elba".to_string(), unlock_ms: 1200, autolock: None, group: true, segments: true, clip_secs: 20, reveal_secs: 10, dates: DateFormat::Iso, old_days: 365 }
     }
 }
 
@@ -114,12 +165,34 @@ impl Settings {
                         s.sort = p;
                     }
                 }
+                "group" => s.group = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0"),
+                "segments" => s.segments = !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0"),
                 "autolock" => {
                     let w = v.to_ascii_lowercase();
                     if matches!(w.as_str(), "never" | "off") {
                         s.autolock = Some(0);
                     } else if let Ok(x) = w.parse::<u32>() {
                         s.autolock = Some(x.min(86_400));
+                    }
+                }
+                "clip" => {
+                    if let Ok(x) = v.parse::<u32>() {
+                        s.clip_secs = x.clamp(5, 300);
+                    }
+                }
+                "reveal" => {
+                    if let Ok(x) = v.parse::<u32>() {
+                        s.reveal_secs = x.clamp(3, 300);
+                    }
+                }
+                "dates" => {
+                    if let Some(f) = DateFormat::parse(v) {
+                        s.dates = f;
+                    }
+                }
+                "old_days" => {
+                    if let Ok(x) = v.parse::<u32>() {
+                        s.old_days = x.clamp(30, 3650);
                     }
                 }
                 "unlock_ms" => {
@@ -159,6 +232,9 @@ impl Settings {
             Some(n) => format!("{text}autolock = {n}\n"),
             None => text,
         };
+        let onoff = |b: bool| if b { "on" } else { "off" };
+        let text = format!("{text}group = {}\nsegments = {}\n", onoff(self.group), onoff(self.segments));
+        let text = format!("{text}clip = {}\nreveal = {}\ndates = {}\nold_days = {}\n", self.clip_secs, self.reveal_secs, self.dates.name(), self.old_days);
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(text.as_bytes())?;

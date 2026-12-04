@@ -19,6 +19,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: The tag matches the version in Cargo.toml
+        run: sh scripts/check-version.sh "${{ github.ref_name }}"
+
       - name: Tests
         run: cargo test --workspace --locked
 

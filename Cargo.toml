@@ -2,6 +2,11 @@
 resolver = "2"
 members = ["crates/elba-platform", "crates/elba-sound", "crates/elba-core", "crates/elba-app", "crates/elba-cli", "crates/elba-desktop"]
 
+[workspace.package]
+# The one version of Elba. Every crate inherits it; `scripts/check-version.sh` guards it and the
+# release workflow refuses a tag that does not match. The vault format has its own number inside the file.
+version = "3.0.0"
+
 [profile.release]
 lto = true
 codegen-units = 1

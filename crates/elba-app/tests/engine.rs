@@ -431,7 +431,7 @@ fn many_entries_go_in_with_one_commit_and_logins_and_audit_work() {
     assert!(items.iter().all(|i| i.tags == ["bitwarden"]) && items.len() == 3);
     let Reply::Logins(l) = call(&e, Command::Logins) else { panic!() };
     assert!(l.contains(&("Mail".to_string(), "me".to_string())));
-    let Reply::Audit(r) = call(&e, Command::Audit) else { panic!() };
+    let Reply::Audit(r) = call(&e, Command::Audit { old_days: 365 }) else { panic!() };
     assert_eq!((r.checked, r.weak.len(), r.repeated.len()), (3, 1, 1));
     // An entry without a name stops the whole import: nothing is added.
     let bad = vec![Credential::new("Ok", "", "x", "", ""), Credential::new("  ", "", "x", "", "")];
@@ -464,4 +464,38 @@ fn imported_entries_keep_their_own_dates_and_folder_tags_and_nonsense_dates_are_
         let i = by(n);
         assert!(i.created > 1_700_000_000_i64 && i.created == i.modified, "{n}: {} {}", i.created, i.modified);
     }
+}
+
+#[test]
+fn merging_one_account_keeps_everything_and_refuses_strangers() {
+    let (_d, p) = vault_path();
+    let e = engine(0);
+    created(&e, &p);
+    let mut a = Credential::new("Google", "me@gmail.com", "pw-1", "https://google.com", "");
+    a.history.push(elba_core::items::HistoryEntry { password: "old-a".into(), replaced: 100 });
+    let mut b = Credential::new("Google login", "ME@gmail.com", "pw-1", "https://www.google.com/login", "recovery: 42");
+    b.favorite = true;
+    b.history.push(elba_core::items::HistoryEntry { password: "old-b".into(), replaced: 200 });
+    b.fields.push(elba_core::items::CustomField { name: "pin".into(), value: "1234".into(), hidden: true });
+    let other = Credential::new("Google work", "me@corp.io", "pw-2", "https://google.com/a", "");
+    let Reply::Saved(ia) = call(&e, Command::SaveCredential { id: None, cred: a }) else { panic!() };
+    let Reply::Saved(ib) = call(&e, Command::SaveCredential { id: None, cred: b }) else { panic!() };
+    let Reply::Saved(io) = call(&e, Command::SaveCredential { id: None, cred: other }) else { panic!() };
+    assert!(matches!(call(&e, Command::SetTags(ib, vec!["mail".into()])), Reply::Ok));
+
+    // Another login is not the same account.
+    assert!(matches!(call(&e, Command::Merge { keep: ia, remove: vec![io] }), Reply::Err(_)));
+    assert!(matches!(call(&e, Command::Merge { keep: ia, remove: vec![ia] }), Reply::Err(_)));
+    let Reply::Items(items) = call(&e, Command::List) else { panic!() };
+    assert_eq!(items.len(), 3, "a refused merge changes nothing");
+
+    assert!(matches!(call(&e, Command::Merge { keep: ia, remove: vec![ib] }), Reply::Saved(k) if k == ia));
+    let Reply::Items(items) = call(&e, Command::List) else { panic!() };
+    assert_eq!(items.len(), 2);
+    let Reply::Credential(c) = call(&e, Command::GetCredential(ia)) else { panic!() };
+    assert_eq!(c.password, "pw-1");
+    assert_eq!(c.history.iter().map(|h| h.password.as_str()).collect::<Vec<_>>(), ["old-b", "old-a"]);
+    assert!(c.notes.contains("recovery: 42") && c.favorite && c.fields.iter().any(|f| f.name == "pin"));
+    let kept = items.iter().find(|i| i.id == ia).unwrap();
+    assert!(kept.tags.contains(&"mail".to_string()), "{:?}", kept.tags);
 }

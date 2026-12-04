@@ -75,6 +75,11 @@ impl ClipGuard {
         ClipGuard { delay: Duration::from_secs(delay_secs as u64), pending: None }
     }
 
+    /// The delay for the next copy; a countdown already running keeps its time.
+    pub fn set_delay(&mut self, delay_secs: u32) {
+        self.delay = Duration::from_secs(delay_secs as u64);
+    }
+
     /// A second copy restarts the countdown for the new content.
     pub fn copy(&mut self, cb: &mut dyn Clipboard, text: &str, now: Instant) -> Result<(), String> {
         let token = cb.set_secret(text)?;
@@ -96,6 +101,10 @@ impl ClipGuard {
         if let Some((_, token)) = self.pending.take() {
             cb.clear_if_unchanged(token);
         }
+    }
+
+    pub fn delay_secs(&self) -> u32 {
+        self.delay.as_secs() as u32
     }
 
     pub fn is_pending(&self) -> bool {

@@ -1,6 +1,6 @@
 //! Drawing of the password section: list, details, history, the edit form, delete confirmation.
 use super::draft::{Draft, DraftEdit, GenKind, GenSet};
-use super::{Elba, Message, Mode, Section, CLIP_SECS};
+use super::{Elba, Message, Mode, Section};
 use crate::secret_input::secret_input;
 use crate::theme::{self, a1, a3, a4, bg, blue, err, lav, mint};
 use elba_app::entries;
@@ -44,56 +44,9 @@ impl Elba {
             .padding([6, 8])
             .style(|_, status| input_style(status));
 
-        let mut list = column![].spacing(2);
-        let mut shown = 0;
-        for it in self.items.iter().filter(|i| i.kind == elba_core::ItemKind::Credential && entries::matches(i, &self.search)) {
-            shown += 1;
-            let selected = self.selected == Some(it.id);
-            let id = it.id;
-            let fav = entries::is_favorite(&it.tags);
-            let tags = entries::user_tags(&it.tags).iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
-            let name_color = if selected { a4() } else { a1() };
-            let mut label = column![row![
-                text(if fav { "\u{2605} " } else { "  " }).size(15).color(if selected { a4() } else { mint() }),
-                text(it.name.clone()).size(15).color(name_color)
-            ]];
-            let date = match self.settings.sort {
-                elba_app::settings::Sort::Name => String::new(),
-                elba_app::settings::Sort::Changed => elba_platform::time::local(it.modified).format().chars().take(10).collect(),
-                elba_app::settings::Sort::Created => elba_platform::time::local(it.created).format().chars().take(10).collect(),
-            };
-            let sub = match (date.is_empty(), tags.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => date,
-                (true, false) => tags,
-                (false, false) => format!("{date}  {tags}"),
-            };
-            if !sub.is_empty() {
-                label = label.push(text(format!("  {sub}")).size(12).color(if selected { theme::mix(blue(), a4(), 0.6) } else { a3() }));
-            }
-            list = list.push(
-                button(label)
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .on_press(Message::Select(id))
-                    .style(move |_, status| {
-                        let hover = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: if selected { Some(blue().into()) } else if hover { Some(theme::surface().into()) } else { None },
-                            text_color: a4(),
-                            border: Border::default(),
-                            ..Default::default()
-                        }
-                    }),
-            );
-        }
-        if !self.items.iter().any(|i| i.kind == elba_core::ItemKind::Credential) {
-            list = list.push(text("No passwords yet. \u{2318}N adds one.").size(14).color(a3()));
-        } else if shown == 0 {
-            list = list.push(text("Nothing matches.").size(14).color(a3()));
-        }
+        let list = self.password_list();
         let sorted = text(format!("sorted by {}   \u{2318}K: sort", self.settings.sort.name())).size(12).color(a3());
-        let middle = column![self.section_label("", "SERVICES"), search, sorted, scrollable(list).height(Length::Fill)]
+        let middle = column![self.section_label("", "SERVICES"), search, sorted, list]
             .spacing(10)
             .width(Length::Fixed(310.0))
             .height(Length::Fill);
@@ -197,17 +150,19 @@ impl Elba {
                 ],
             ),
         ]
-        .spacing(8);
+        .spacing(12);
         if !c.url.is_empty() {
-            let url = mouse_area(field("URL", c.url.clone())).on_press(Message::OpenUrl).interaction(iced::mouse::Interaction::Pointer);
-            col = col.push(url);
+            // Long addresses are cut for the eye only; Copy takes the whole one.
+            let shown: String = if c.url.chars().count() > 34 { c.url.chars().take(33).collect::<String>() + "\u{2026}" } else { c.url.clone() };
+            let url = mouse_area(field("URL", shown)).on_press(Message::OpenUrl).interaction(iced::mouse::Interaction::Pointer);
+            col = col.push(self.with_chips(url.into(), vec![self.chip("Open", false, Message::OpenUrlNow), self.chip("Copy", false, Message::CopyUrl)]));
         }
         if !tags.is_empty() {
             col = col.push(field("Tags", tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")));
         }
         if let Some(it) = self.selected.and_then(|id| self.items.iter().find(|i| i.id == id)) {
-            col = col.push(field("Created", elba_platform::time::local(it.created).format()));
-            col = col.push(field("Changed", elba_platform::time::local(it.modified).format()));
+            col = col.push(field("Created", self.day_time(it.created)));
+            col = col.push(field("Changed", self.day_time(it.modified)));
         }
         for f in &c.fields {
             let v = if f.hidden && !revealed { MASK.to_string() } else { f.value.clone() };
@@ -227,14 +182,14 @@ impl Elba {
         );
         col = col.push(
             text(if c.totp.is_some() {
-                "\u{2318}\u{21E7}C password   \u{2318}\u{21E7}L login   \u{2318}\u{21E7}O code"
+                "\u{2318}\u{21E7}C password   \u{2318}\u{21E7}L login   \u{2318}\u{21E7}U address   \u{2318}\u{21E7}O code"
             } else {
-                "\u{2318}\u{21E7}C copy password    \u{2318}\u{21E7}L copy login"
+                "\u{2318}\u{21E7}C password   \u{2318}\u{21E7}L login   \u{2318}\u{21E7}U address"
             })
             .size(13)
             .color(a3()),
         );
-        col = col.push(text(format!("What you copy leaves the clipboard after {CLIP_SECS} s.")).size(13).color(a3()));
+        col = col.push(text(format!("What you copy leaves the clipboard after {} s.", self.guard.delay_secs())).size(13).color(a3()));
         col = col.push(container(text("")).height(Length::Fixed(6.0)));
         col = col.push(self.history_view(c));
         scrollable(container(col).padding(iced::Padding { right: 18.0, ..Default::default() })).into()
@@ -280,7 +235,7 @@ impl Elba {
         }
         for (i, h) in c.history.iter().enumerate().take(HISTORY_MAX) {
             let shown = matches!(self.hist_shown, Some((n, until)) if n == i && until > std::time::Instant::now());
-            let when = elba_platform::time::local(h.replaced).format();
+            let when = self.day_time(h.replaced);
             col = col.push(
                 row![
                     text(when).size(13).color(a3()),

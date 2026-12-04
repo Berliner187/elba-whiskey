@@ -23,6 +23,7 @@ pub mod engine;
 pub mod entries;
 pub mod files;
 pub mod generator;
+pub mod group;
 pub mod import;
 pub mod markdown;
 pub mod party;

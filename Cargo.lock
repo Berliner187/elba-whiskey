@@ -669,7 +669,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elba-app"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "elba-core",
  "elba-platform",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "elba-cli"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "elba-app",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "elba-core"
-version = "0.2.0"
+version = "3.0.0"
 dependencies = [
  "argon2",
  "base64ct",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "elba-desktop"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "elba-app",
  "elba-core",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "elba-platform"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "objc2 0.6.5",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "elba-sound"
-version = "0.1.0"
+version = "3.0.0"
 
 [[package]]
 name = "embedded-io"
@@ -2894,9 +2894,9 @@ dependencies = [
 
 [[package]]
 name = "tar"
-version = "0.4.40"
+version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b16afcea1f22891c49a00c751c7b63b2233284064f11a200fc624137c51e2ddb"
+checksum = "22692a6476a21fa75fdfc11d452fda482af402c008cdbaf3476414e122040973"
 dependencies = [
  "filetime",
  "libc",

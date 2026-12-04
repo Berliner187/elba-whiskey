@@ -25,7 +25,8 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 pub const CODENAME: &str = "WHISKEY UANNAR";
-pub const RELEASE: &str = "2.0.0_ALPHA";
+/// The one version of Elba (the workspace version).
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 const CLIP_SECS: f32 = 20.0;
 const REVEAL_SECS: f32 = 10.0;
 

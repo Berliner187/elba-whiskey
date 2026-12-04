@@ -1035,9 +1035,22 @@ fn the_palette_finds_entries_and_notes_and_opens_them() {
 fn palette_commands_work_like_a_command_line() {
     let (_d, mut app, clip) = unlocked();
 
+    // `gen 24` makes a handful of passwords and shows them in the box; nothing is copied yet.
     palette(&mut app, "gen 24");
     let _ = app.update(Message::Enter);
-    assert_eq!(clip.content().chars().count(), 24, "a 24-character password was copied");
+    assert!(app.palette_open(), "the box stays open to show the passwords");
+    assert_eq!(clip.content(), "");
+    shot(&app, "palette-gen");
+    let rows = app.palette_rows("gen 24");
+    let made: Vec<_> = rows.iter().filter(|r| matches!(r.hit, elba_desktop::app::palette::Hit::CopyGenerated(_))).collect();
+    assert_eq!(made.len(), 6);
+    assert!(made.iter().all(|r| r.label.chars().count() == 24));
+    let second = made[1].label.clone();
+    // Click the second one: it is copied, the box closes.
+    let _ = app.update(Message::PaletteRun(1));
+    assert!(!app.palette_open());
+    assert_eq!(clip.content(), second);
+    assert!(app.status_text().unwrap_or("").contains("leaves the clipboard"));
     assert_eq!(app.item_names().len(), 4, "and nothing was saved");
 
     palette(&mut app, "find kozak");
@@ -1522,6 +1535,23 @@ fn the_address_opens_in_the_browser_only_with_the_command_key_and_only_if_it_is_
     app.set_cmd_down(true);
     let _ = app.update(Message::OpenUrl);
     assert_eq!(*opened.borrow(), vec!["https://github.com".to_string()]);
+
+    // The Open button needs no key; Copy takes the address to the clipboard and it is cleared later.
+    app.set_cmd_down(false);
+    let _ = app.update(Message::OpenUrlNow);
+    assert_eq!(opened.borrow().len(), 2);
+    let _ = app.update(Message::CopyUrl);
+    assert!(app.status_text().unwrap().starts_with("Address copied"), "{:?}", app.status_text());
+    shot(&app, "detail-url-buttons");
+}
+
+#[test]
+fn copying_the_address_of_an_entry_without_one_says_so() {
+    let (_d, mut app, _) = unlocked();
+    run_palette(&mut app, "dprofile");
+    settle(&mut app, |a| a.detail_service() == Some("Dprofile"));
+    let _ = app.update(Message::CopyUrl);
+    assert!(app.status_text().unwrap().contains("no address"), "{:?}", app.status_text());
 }
 
 #[test]
@@ -1758,4 +1788,248 @@ fn the_about_links_open_the_site_and_the_promo_page() {
     let _ = app.update(Message::LinkOpen("https://berliner187.github.io/works/programming/elba/about"));
     assert_eq!(opened.borrow().len(), 2);
     assert!(opened.borrow()[1].ends_with("/elba/about"));
+}
+
+fn make_vault_with_sites(dir: &tempfile::TempDir) -> PathBuf {
+    let p = dir.path().join("vault.elba");
+    let mut v = Vault::create(&p, "pw", CreateOptions { kdf: weak(), allow_weak_kdf: true }).unwrap();
+    for (s, l, u) in [
+        ("Apple", "me@icloud.com", "https://appleid.apple.com"),
+        ("Google", "kozak@gmail.com", "https://google.com"),
+        ("Google login", "kozak@gmail.com", "https://www.google.com/login"),
+        ("Google work", "kozak@corp.io", "google.com/a?x=1"),
+        ("GitHub", "kozak_dev", "https://github.com"),
+        ("Notes bank", "me", ""),
+    ] {
+        let c = Credential::new(s, l, "hunter2", u, "");
+        v.put_inline(ItemKind::Credential, s, &[], &c.encode().unwrap()).unwrap();
+    }
+    v.close().unwrap();
+    std::fs::write(dir.path().join("settings.conf"), "splash = off\nsegments = off\n").unwrap();
+    p
+}
+
+#[test]
+fn accounts_of_one_site_fold_into_one_row_and_open_on_click_search_or_selection() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault_with_sites(&d), opts(0));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    // The folding needs the sites from the vault thread, which arrive just after the list.
+    settle(&mut app, |a| a.screen == Screen::Vault && a.list_text().iter().any(|l| l.starts_with("google.com (3)")));
+    assert_eq!(app.list_text(), ["Apple", "GitHub", "google.com (3)", "Notes bank"]);
+    shot(&app, "list-folded");
+    // A click opens the site and shows every account with its login.
+    let _ = app.update(Message::GroupToggle("google.com".into()));
+    assert_eq!(app.list_text(), ["Apple", "GitHub", "google.com (3)", "  Google", "  Google login", "  Google work", "Notes bank"]);
+    shot(&app, "list-open");
+    let _ = app.update(Message::GroupToggle("google.com".into()));
+    assert_eq!(app.list_text().len(), 4);
+    // The open entry keeps its site open; searching opens everything it finds.
+    let id = app.id_of("Google work").unwrap();
+    let _ = app.update(Message::Select(id));
+    assert!(app.list_text().contains(&"  Google work".to_string()));
+    let _ = app.update(Message::Select(app.id_of("GitHub").unwrap()));
+    assert_eq!(app.list_text().len(), 4);
+    let _ = app.update(Message::Search("google".into()));
+    assert_eq!(app.list_text(), ["google.com (3)", "  Google", "  Google login", "  Google work"]);
+    let _ = app.update(Message::Search(String::new()));
+    // Off: every entry has its row; the choice is kept.
+    let _ = app.update(Message::GroupSet(false));
+    assert_eq!(app.list_text().len(), 6);
+    assert!(!Elba::new(d.path().join("vault.elba"), opts(0)).settings().group);
+    let _ = app.update(Message::GroupSet(true));
+    assert_eq!(app.list_text().len(), 4);
+}
+
+#[test]
+fn the_list_has_titles_by_letter_or_by_age_and_they_can_be_switched_off() {
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault_with_sites(&d), opts(0));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault && a.list_text().iter().any(|l| l.starts_with("google.com (3)")));
+    let _ = app.update(Message::SegmentsSet(true));
+    assert_eq!(app.list_text(), ["# A", "Apple", "# G", "GitHub", "google.com (3)", "# N", "Notes bank"]);
+    // By date: everything was made a moment ago.
+    run_palette(&mut app, "sort changed");
+    let t = app.list_text();
+    assert_eq!(t[0], "# TODAY");
+    assert_eq!(t.iter().filter(|l| l.starts_with("# ")).count(), 1, "{t:?}");
+    shot(&app, "list-titles");
+    run_palette(&mut app, "titles off");
+    assert!(app.list_text().iter().all(|l| !l.starts_with("# ")));
+    run_palette(&mut app, "fold off");
+    assert_eq!(app.list_text().len(), 6);
+}
+
+#[test]
+fn the_audit_shows_dates_lists_duplicates_and_merges_them_only_after_a_question() {
+    use elba_desktop::app::audit::AuditTab;
+    let d = tempfile::tempdir().unwrap();
+    let mut app = Elba::new(make_vault_with_sites(&d), opts(0));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault && a.list_text().iter().any(|l| l.starts_with("google.com (3)")));
+    let _ = app.update(Message::Section(Section::Audit));
+    settle(&mut app, |a| a.audit_report().is_some());
+    // Google and Google login are one account (same site, login, password); Google work is not.
+    let r = app.audit_report().unwrap();
+    assert_eq!(r.duplicates.len(), 1);
+    assert_eq!(r.duplicates[0].members.len(), 2);
+    let _ = app.update(Message::AuditTab(AuditTab::Duplicates));
+    shot(&app, "audit-duplicates");
+    // Asking changes nothing; cancelling too.
+    let _ = app.update(Message::MergeAsk(0));
+    shot(&app, "audit-merge-ask");
+    let _ = app.update(Message::MergeCancel);
+    assert!(app.id_of("Google").is_some() && app.id_of("Google login").is_some());
+    // Yes: one entry is left, the audit is fresh and the list too.
+    let _ = app.update(Message::MergeAsk(0));
+    let _ = app.update(Message::MergeDo);
+    settle(&mut app, |a| a.audit_report().map_or(false, |r| r.duplicates.is_empty()) && a.visible_names().len() == 5);
+    assert!(app.status_text().unwrap_or("").starts_with("Merged 2 entries"));
+    assert!(app.id_of("Google").is_some() != app.id_of("Google login").is_some(), "exactly one of the two is left");
+}
+
+#[test]
+fn old_passwords_show_the_date_next_to_the_age() {
+    use elba_desktop::app::audit::AuditTab;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("vault.elba");
+    let mut v = Vault::create(&p, "pw", CreateOptions { kdf: weak(), allow_weak_kdf: true }).unwrap();
+    let mut c = Credential::new("Ancient", "me", "k9#Vz!q2Lm8@Xr4T", "https://old.example", "");
+    c.fields.push(elba_core::items::CustomField { name: elba_app::import::CHANGED_FIELD.into(), value: "2021-03-12".into(), hidden: false });
+    v.put_inline(ItemKind::Credential, "Ancient", &[], &c.encode().unwrap()).unwrap();
+    v.close().unwrap();
+    std::fs::write(d.path().join("settings.conf"), "splash = off\n").unwrap();
+    let mut app = Elba::new(p, opts(0));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    let _ = app.update(Message::Section(Section::Audit));
+    settle(&mut app, |a| a.audit_report().is_some());
+    let f = &app.audit_report().unwrap().old[0];
+    assert_eq!(elba_app::import::date_string(f.when), "2021-03-12");
+    let _ = app.update(Message::AuditTab(AuditTab::Old));
+    shot(&app, "audit-old-dates");
+}
+
+// ---------------------------------------------------------------- command list and more settings (3.2)
+
+#[test]
+fn the_empty_box_lists_every_command_and_hides_the_surprise() {
+    use elba_desktop::app::commands::COMMANDS;
+    let (_d0, app, _) = unlocked();
+    let rows = app.palette_rows("");
+    {
+        let mut a2 = app;
+        let _ = a2.update(Message::PaletteToggle);
+        shot(&a2, "palette-commands");
+        let _ = a2.update(Message::PaletteClose);
+        let _ = a2.update(Message::SettingsToggle);
+        shot(&a2, "settings-more");
+    }
+    let (_d, app, _) = unlocked();
+    let rows = if rows.is_empty() { app.palette_rows("") } else { rows };
+    for c in COMMANDS.iter().filter(|c| !c.hidden) {
+        assert!(rows.iter().any(|r| r.cmd == c.name), "the empty box lacks `{}`", c.name);
+    }
+    assert!(!rows.iter().any(|r| r.cmd == "party"));
+}
+
+#[test]
+fn a_command_with_choices_opens_them_and_half_a_word_finds_it() {
+    let (_d, mut app, _) = unlocked();
+    palette(&mut app, "");
+    let i = app.palette_rows("").iter().position(|r| r.cmd == "autolock").unwrap();
+    let _ = app.update(Message::PaletteRun(i));
+    assert!(app.palette_open(), "the box stays open with the choices");
+    assert_eq!(app.palette_text(), "autolock ");
+    assert_eq!(app.palette_rows("autolock ").len(), 6);
+    // Half a word finds the command.
+    assert!(app.palette_rows("cl").iter().any(|r| r.cmd == "clip"));
+    assert!(app.palette_rows("rev").iter().any(|r| r.cmd == "reveal"));
+}
+
+#[test]
+fn the_clipboard_time_is_a_setting_and_the_copy_message_follows_it() {
+    let (d, mut app, clip) = unlocked();
+    run_palette(&mut app, "clip 10s");
+    assert_eq!(app.settings().clip_secs, 10);
+    let first = app.item_names()[0].to_string();
+    let id = app.id_of(&first).unwrap();
+    let _ = app.update(Message::Select(id));
+    settle(&mut app, |a| a.detail_service().is_some());
+    let _ = app.update(Message::CopyLogin);
+    assert!(app.status_text().unwrap_or("").contains("10 s"), "{:?}", app.status_text());
+    assert!(!clip.content().is_empty());
+    let kept = elba_app::settings::Settings::load(&d.path().join("settings.conf"));
+    assert_eq!(kept.clip_secs, 10);
+}
+
+#[test]
+fn reveal_time_dates_and_the_old_threshold_are_set_from_the_palette() {
+    let (d, mut app, _) = unlocked();
+    run_palette(&mut app, "reveal 30");
+    run_palette(&mut app, "dates long");
+    run_palette(&mut app, "old 730");
+    let st = app.settings();
+    assert_eq!((st.reveal_secs, st.dates, st.old_days), (30, elba_app::settings::DateFormat::Long, 730));
+    let today = elba_app::settings::DateFormat::Long.day(&elba_platform::time::local(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64,
+    ));
+    // The last message came from `old`; the dates message named today in the chosen form.
+    run_palette(&mut app, "dates long");
+    assert!(app.status_text().unwrap_or("").contains(&today), "{:?} / {today}", app.status_text());
+    let kept = elba_app::settings::Settings::load(&d.path().join("settings.conf"));
+    assert_eq!((kept.reveal_secs, kept.old_days), (30, 730));
+}
+
+#[test]
+fn commands_md_lists_exactly_the_commands_and_keys_of_the_app() {
+    use elba_desktop::app::commands::{COMMANDS, HOTKEYS};
+    let md = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../COMMANDS.md")).unwrap();
+    // First backtick word of every table row.
+    let firsts: Vec<String> = md
+        .lines()
+        .filter(|l| l.starts_with("| `"))
+        .map(|l| l[3..].split('`').next().unwrap().to_string())
+        .collect();
+    let mut want: Vec<String> = COMMANDS.iter().map(|c| c.usage.to_string()).chain(HOTKEYS.iter().map(|h| h.0.to_string())).collect();
+    let mut have = firsts.clone();
+    want.sort();
+    have.sort();
+    assert_eq!(have, want, "COMMANDS.md and the app disagree");
+    // Every command's description, example and aliases are in its row.
+    for c in COMMANDS {
+        let row = md.lines().find(|l| l.starts_with(&format!("| `{}`", c.usage))).unwrap();
+        assert!(row.contains(c.does), "{}: description", c.name);
+        assert!(row.contains(&format!("`{}`", c.example)), "{}: example", c.name);
+        for a in c.aliases {
+            assert!(row.contains(&format!("`{a}`")), "{}: alias {a}", c.name);
+        }
+    }
+}
+
+#[test]
+fn the_key_chords_in_the_code_are_the_ones_listed() {
+    use elba_desktop::app::commands::HOTKEYS;
+    let src = include_str!("../src/app.rs");
+    let mut found: Vec<String> = Vec::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("(\"") {
+            if let Some((key, after)) = rest.split_once("\", ") {
+                if (after.starts_with("false) =>") || after.starts_with("true) =>")) && key.chars().count() == 1 {
+                    let shift = after.starts_with("true");
+                    found.push(format!("\u{2318}{}{}", if shift { "\u{21E7}" } else { "" }, key.to_uppercase()));
+                }
+            }
+        }
+    }
+    let mut listed: Vec<String> = HOTKEYS.iter().map(|h| h.0.to_string()).filter(|k| k.starts_with('\u{2318}') && !k.ends_with('\u{232B}')).collect();
+    found.sort();
+    listed.sort();
+    assert_eq!(found, listed);
 }

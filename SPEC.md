@@ -745,3 +745,23 @@ DMG и инструкция Gatekeeper, затем Linux. **Windows послед
 
 - Settings panel: `Auto-lock` chips 1 min, 5 min, 10 min, 30 min, 1 hour, Never; palette `autolock [10m|2h|90s|never]`. Kept as `autolock = <seconds>` in `settings.conf` (absent: the engine's 5 minutes; 0 or `never`: no idle lock). Applied at once (`Command::SetAutoLock`) and after every unlock. "Never" only turns off the idle timer: locking at sleep and with the screen stays on, and the status line says so.
 - `ELBA/ABOUT` block in the panel: what Elba is, "Design & Dev by Kozak · since 2021", two links (the site and the Elba page) opened in the browser.
+
+## Stage 8h — Sites folded, titles, audit duplicates and merge, URL copy (done)
+
+- Display only: entries of one site share one row (`group::site_key` = host without scheme, `www`, port, path, query and userinfo; the service name when there is no address). `accounts.google.com` is not `google.com`. A folded row opens to its accounts (login shown). Settings: `Fold sites`, palette `fold on/off`, `group = on|off`.
+- The list has titles: letters for the name sort, ages (today, this week, this month, earlier this year, each year) for the date sorts, `★ FAVORITES` first. Settings `Titles`, `segments = on|off`.
+- Audit: the real date next to "N days", a `Duplicates` tab (same site, same login, same password). `Merge` asks first, then keeps the newest entry, carries over history, notes, one-time code, extra fields, tags and favourite, and deletes the others (`Command::Merge`; the engine checks that the entries really are one account).
+- The address has `Open` and `Copy` chips and `⌘⇧U`; the details have more air.
+
+## Stage 8i — Command list, `gen`, more settings, version 3.2.0 (done)
+
+- The empty command box lists every command with a short description; `gen 24` runs at once and shows six passwords in the box, a click copies one (nothing is saved, the box closes). Commands with choices open them on a click; half a word finds a command. `COMMANDS.md` is the specification; `commands.rs` holds the same list, and two tests keep the file, the list and the key chords in the code equal.
+- New settings (panel and palette, kept in `settings.conf`): `clip` (10 s, 20 s, 30 s, 1 min; default 20 s), `reveal` (5 s, 10 s, 30 s, 1 min; default 10 s), `dates` (`iso` 2026-12-04, `long` 4 Dec 2026), `old_days` (180, 365, 730; default 365; `Command::Audit { old_days }`). The settings panel scrolls.
+- Versions of the app crates are 3.2.0 (the core keeps its own format version). The bundle script reads the desktop crate, so the Mac bundle says 3.2.0.
+- Not verified: how it feels on the Mac; the CLI does not have any of this yet.
+
+## Stage 8j — One version (done)
+
+- The version lives in one place: `[workspace.package] version` in the root `Cargo.toml` (now 3.2.0). Every crate has `version.workspace = true`, the core included; the vault format has its own number inside the file. The CLI (`--version`, the login screen) and the desktop About block show `CARGO_PKG_VERSION`; before, the CLI had its own constant (`2.0.0_ALPHA`) and the crates said 0.1.0 and 0.2.0.
+- `scripts/check-version.sh` fails if a crate has its own version; with a tag it fails if the tag is not `v<version>` or a pre-release of it (`v3.2.0-rc.1`). CI runs it, the release workflow runs it first, the bundle script reads the number from it.
+- To release: change the number in `Cargo.toml`, commit, tag `v<number>`.

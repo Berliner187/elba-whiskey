@@ -177,7 +177,7 @@ fn create_validates_then_creates_and_login_works() {
     advance(&mut app, 3.0);
     let login = render(&app);
     assert!(login.contains("WHISKEY UANNAR FOR UNIX") && login.contains("by Berliner187") && login.contains("ELBA/LOGIN ~E"));
-    assert!(login.contains("EEEEEEEEEEEEEE") && login.contains("2.0.0_ALPHA"));
+    assert!(login.contains("EEEEEEEEEEEEEE") && login.contains(env!("CARGO_PKG_VERSION")));
 
     typ(&mut app, "wrong password here");
     press(&mut app, KeyCode::Enter);

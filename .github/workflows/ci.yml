@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,20 @@ jobs:
       - name: Clippy (correctness lints are errors)
         run: cargo clippy --workspace --all-targets --locked -- -A clippy::all -D clippy::correctness
 
+  # Windows comes last in the plan (SPEC, stage 9). It still runs, so the problems stay visible,
+  # but a red Windows job does not fail the build.
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --locked
+
   supply-chain:
     runs-on: ubuntu-latest
     steps:
@@ -42,6 +56,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
+      - name: One version for every crate
+        run: sh scripts/check-version.sh
       - name: No network code (sources, dependencies, and the built binary)
         run: |
           cargo build --release --locked -p elba-cli

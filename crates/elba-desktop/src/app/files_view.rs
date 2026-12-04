@@ -40,7 +40,7 @@ impl Elba {
             let selected = self.selected == Some(it.id);
             let id = it.id;
             let name = if it.kind == ItemKind::Folder { format!("{}/", it.name) } else { it.name.clone() };
-            let date: String = elba_platform::time::local(it.modified).format().chars().take(10).collect();
+            let date = self.day(it.modified);
             let label = column![
                 text(name).size(15).color(if selected { a4() } else { a1() }),
                 text(format!("{}  {}", human(it.size), date)).size(12).color(if selected { theme::mix(blue(), a4(), 0.6) } else { a3() }),
@@ -162,7 +162,7 @@ impl Elba {
         }
         let folder = it.kind == ItemKind::Folder;
         let kind = if folder { Viewable::Other } else { view::kind_of(&it.name) };
-        let date = elba_platform::time::local(it.modified).format();
+        let date = self.day_time(it.modified);
         let mut actions = row![].spacing(8);
         if kind != Viewable::Other {
             actions = actions.push(self.chip("View", self.files.shown.is_some(), Message::FileView));

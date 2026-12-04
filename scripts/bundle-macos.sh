@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 command -v cargo >/dev/null 2>&1 || { echo "Rust is not installed: https://rustup.rs" >&2; exit 1; }
 
 # ELBA_VERSION overrides the number from Cargo.toml (the release workflow passes the tag).
-VERSION=${ELBA_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/elba-desktop/Cargo.toml | head -1)}
+VERSION=${ELBA_VERSION:-$(sh scripts/check-version.sh --print)}
 VERSION=${VERSION#v}          # tag v3.0.0-alpha.1 -> 3.0.0-alpha.1 (the file name)
 PLIST_VERSION=${VERSION%%-*}  # 3.0.0 (macOS wants digits and dots in Info.plist)
 OUT=dist

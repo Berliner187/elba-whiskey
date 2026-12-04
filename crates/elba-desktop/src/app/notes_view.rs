@@ -85,7 +85,7 @@ impl Elba {
             let selected = open == Some(it.id);
             let id = it.id;
             let pinned = entries::is_pinned(&it.tags);
-            let date: String = elba_platform::time::local(it.modified).format().chars().take(10).collect();
+            let date = self.day(it.modified);
             let tags = entries::user_tags(&it.tags).iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
             let sub = if tags.is_empty() { date } else { format!("{date}  {tags}") };
             let label = column![

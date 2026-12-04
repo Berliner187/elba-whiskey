@@ -103,6 +103,8 @@ pub struct Finding {
     pub id: ItemId,
     pub name: String,
     pub detail: String,
+    /// When the password was last changed, Unix seconds (0 for the weak ones).
+    pub when: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,13 +117,17 @@ pub struct Report {
     /// Entries that have a password.
     pub checked: usize,
     pub weak: Vec<Finding>,
+    /// The same password on different sites or accounts.
     pub repeated: Vec<Group>,
     pub old: Vec<Finding>,
+    /// The same site, the same login and the same password more than once: one account that was
+    /// saved several times (`google.com` and `google.com/login`, say). Newest first in a group.
+    pub duplicates: Vec<Group>,
 }
 
 impl Report {
     pub fn problems(&self) -> usize {
-        self.weak.len() + self.repeated.iter().map(|g| g.members.len()).sum::<usize>() + self.old.len()
+        self.weak.len() + self.repeated.iter().map(|g| g.members.len()).sum::<usize>() + self.old.len() + self.duplicates.iter().map(|g| g.members.len()).sum::<usize>()
     }
 }
 
@@ -136,9 +142,17 @@ pub fn changed_at(c: &Credential, modified: i64) -> i64 {
 
 /// `entries`: id, entry name, last-modified Unix time, content. `now`: Unix seconds.
 pub fn audit(entries: &[(ItemId, String, i64, Credential)], now: i64) -> Report {
+    audit_with(entries, now, OLD_DAYS)
+}
+
+/// The same, with the number of days after which a password counts as old.
+pub fn audit_with(entries: &[(ItemId, String, i64, Credential)], now: i64, old_after_days: i64) -> Report {
     let mut r = Report::default();
     let mut old_days: HashMap<ItemId, i64> = HashMap::new();
     let mut by_hash: HashMap<[u8; 32], Vec<(ItemId, String)>> = HashMap::new();
+    // One account = site + login + password.
+    let mut who: HashMap<ItemId, (String, String)> = HashMap::new();
+    let mut by_account: HashMap<(String, String, [u8; 32]), Vec<(ItemId, String, i64)>> = HashMap::new();
     for (id, name, modified, c) in entries {
         if c.password.is_empty() {
             continue;
@@ -154,17 +168,40 @@ pub fn audit(entries: &[(ItemId, String, i64, Credential)], now: i64) -> Report 
             } else {
                 format!("easy to guess (about {} bits)", bits.round() as i64)
             };
-            r.weak.push(Finding { id: *id, name: name.clone(), detail: why });
+            r.weak.push(Finding { id: *id, name: name.clone(), detail: why, when: 0 });
         }
         let h: [u8; 32] = Sha256::digest(c.password.as_bytes()).into();
         by_hash.entry(h).or_default().push((*id, name.clone()));
-        let days = (now - changed_at(c, *modified)) / 86_400;
-        if days > OLD_DAYS {
+        let key = crate::group::site_key(&c.url, &c.service);
+        let login = c.login.trim().to_lowercase();
+        who.insert(*id, (key.clone(), login.clone()));
+        if !key.is_empty() {
+            by_account.entry((key, login, h)).or_default().push((*id, name.clone(), *modified));
+        }
+        let when = changed_at(c, *modified);
+        let days = (now - when) / 86_400;
+        if days > old_after_days {
             old_days.insert(*id, days);
-            r.old.push(Finding { id: *id, name: name.clone(), detail: format!("not changed for {} days", days) });
+            r.old.push(Finding { id: *id, name: name.clone(), detail: format!("not changed for {} days", days), when });
         }
     }
-    let mut groups: Vec<Group> = by_hash.into_values().filter(|m| m.len() > 1).map(|mut members| {
+    // Saved twice is not "the same password on two services": such a group counts as one account.
+    let mut dups: Vec<Group> = by_account
+        .into_values()
+        .filter(|m| m.len() > 1)
+        .map(|mut m| {
+            m.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+            Group { members: m.into_iter().map(|(id, name, _)| (id, name)).collect() }
+        })
+        .collect();
+    dups.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then_with(|| a.members[0].1.to_lowercase().cmp(&b.members[0].1.to_lowercase())));
+    r.duplicates = dups;
+    let mut groups: Vec<Group> = by_hash.into_values().filter(|m| {
+        let mut ids: Vec<&(String, String)> = m.iter().filter_map(|(id, _)| who.get(id)).collect();
+        ids.sort();
+        ids.dedup();
+        m.len() > 1 && ids.len() > 1
+    }).map(|mut members| {
         members.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
         Group { members }
     }).collect();

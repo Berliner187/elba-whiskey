@@ -2,7 +2,7 @@
 //! reachable from the palette (`theme`, `sound`, `volume`, `splash`, `sort`).
 use super::{Elba, Kind, Message};
 use crate::theme::{self, a1, a3, a4, bg, blue, lav, mint};
-use elba_app::settings::{Sort, Splash};
+use elba_app::settings::{DateFormat, Sort, Splash};
 use elba_app::{Command};
 use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, text};
 use iced::{Border, Element, Length};
@@ -51,6 +51,20 @@ impl Elba {
             Splash::Off => "Splash is off.",
         };
         self.say(Kind::Ok, note);
+    }
+
+    pub(crate) fn set_group(&mut self, on: bool) {
+        let mut st = self.settings.clone();
+        st.group = on;
+        self.set_settings(st);
+        self.say(Kind::Ok, if on { "Accounts of one site are folded into one row." } else { "Every entry has its own row." });
+    }
+
+    pub(crate) fn set_segments(&mut self, on: bool) {
+        let mut st = self.settings.clone();
+        st.segments = on;
+        self.set_settings(st);
+        self.say(Kind::Ok, if on { "The list has titles." } else { "The list has no titles." });
     }
 
     pub(crate) fn set_sort(&mut self, m: Sort) {
@@ -103,6 +117,43 @@ impl Elba {
             format!("The vault locks after {label} without activity.")
         };
         self.say(if secs == 0 { Kind::Info } else { Kind::Ok }, note);
+    }
+
+    /// Seconds on the clipboard, seconds on screen, days until old: the offered values.
+    pub(crate) const CLIP_CHOICES: [(u32, &'static str); 4] = [(10, "10 s"), (20, "20 s"), (30, "30 s"), (60, "1 min")];
+    pub(crate) const REVEAL_CHOICES: [(u32, &'static str); 4] = [(5, "5 s"), (10, "10 s"), (30, "30 s"), (60, "1 min")];
+    pub(crate) const OLD_CHOICES: [(u32, &'static str); 3] = [(180, "180 days"), (365, "365 days"), (730, "730 days")];
+
+    pub(crate) fn set_clip(&mut self, secs: u32) {
+        let mut st = self.settings.clone();
+        st.clip_secs = secs.clamp(5, 300);
+        self.set_settings(st);
+        self.say(Kind::Ok, format!("A copied secret leaves the clipboard after {} s.", secs.clamp(5, 300)));
+    }
+
+    pub(crate) fn set_reveal(&mut self, secs: u32) {
+        let mut st = self.settings.clone();
+        st.reveal_secs = secs.clamp(3, 300);
+        self.set_settings(st);
+        self.say(Kind::Ok, format!("A shown password hides itself after {} s.", secs.clamp(3, 300)));
+    }
+
+    pub(crate) fn set_dates(&mut self, f: DateFormat) {
+        let mut st = self.settings.clone();
+        st.dates = f;
+        self.set_settings(st);
+        let now = self.day((self.clock)() as i64);
+        self.say(Kind::Ok, format!("Dates look like this: {now}."));
+    }
+
+    pub(crate) fn set_old_days(&mut self, days: u32) {
+        let mut st = self.settings.clone();
+        st.old_days = days.clamp(30, 3650);
+        self.set_settings(st);
+        if self.section == super::Section::Audit {
+            self.audit_request();
+        }
+        self.say(Kind::Ok, format!("The audit calls a password old after {} days.", days.clamp(30, 3650)));
     }
 
     /// A link of the About block.
@@ -176,8 +227,9 @@ impl Elba {
         let panel = container(
             column![
                 text("ELBA/SETTINGS ~E").size(12).color(lav()),
+                scrollable(column![
                 text("THEME").size(12).color(a3()),
-                scrollable(themes).height(Length::Fixed(150.0)),
+                scrollable(themes).height(Length::Fixed(120.0)),
                 self.setting_row("Sound", vec![self.chip("On", on(st.sound), Message::SoundSet(true)), self.chip("Off", !st.sound, Message::SoundSet(false))]),
                 self.setting_row(
                     "Volume",
@@ -191,20 +243,44 @@ impl Elba {
                     "Sort",
                     [Sort::Name, Sort::Changed, Sort::Created].into_iter().map(|m| self.chip(m.name(), st.sort == m, Message::SortSet(m))).collect()
                 ),
+                self.setting_row("Fold sites", vec![self.chip("On", st.group, Message::GroupSet(true)), self.chip("Off", !st.group, Message::GroupSet(false))]),
+                self.setting_row("Titles", vec![self.chip("On", st.segments, Message::SegmentsSet(true)), self.chip("Off", !st.segments, Message::SegmentsSet(false))]),
                 self.setting_row(
                     "Auto-lock",
                     Self::AUTOLOCK.iter().map(|&(n, l)| self.chip(l, self.autolock_now() == n, Message::AutolockSet(n))).collect()
+                ),
+                self.setting_row(
+                    "Clipboard",
+                    Self::CLIP_CHOICES.iter().map(|&(n, l)| self.chip(l, st.clip_secs == n, Message::ClipSet(n))).collect()
+                ),
+                self.setting_row(
+                    "Show pw",
+                    Self::REVEAL_CHOICES.iter().map(|&(n, l)| self.chip(l, st.reveal_secs == n, Message::RevealSet(n))).collect()
+                ),
+                self.setting_row(
+                    "Dates",
+                    [DateFormat::Iso, DateFormat::Long].into_iter().map(|f| self.chip(f.name(), st.dates == f, Message::DatesSet(f))).collect()
+                ),
+                self.setting_row(
+                    "Old after",
+                    Self::OLD_CHOICES.iter().map(|&(n, l)| self.chip(l, st.old_days == n, Message::OldDaysSet(n))).collect()
                 ),
                 text("Own themes: *.theme files in the \"themes\" folder next to the vault.").size(12).color(a3()),
                 container(text("")).height(Length::Fixed(1.0)).width(Length::Fill).style(|_| container::Style { background: Some(theme::line().into()), ..Default::default() }),
                 text("ELBA/ABOUT ~E").size(12).color(lav()),
                 text("Elba keeps your passwords, notes and files in one encrypted file on this computer. It has no network code at all.").size(13).color(a1()),
+                text(concat!("Elba ", env!("CARGO_PKG_VERSION"))).size(13).color(a4()),
                 text("Design & Dev by Kozak  \u{b7}  since 2021").size(13).color(a4()),
                 row![self.link("berliner187.github.io", SITE), text("  \u{b7}  ").size(13).color(a3()), self.link("About Elba", PROMO)].align_y(iced::Alignment::Center),
+                ]
+                .spacing(10)
+                .padding(iced::Padding { right: 14.0, ..Default::default() }))
+                .height(Length::Fill),
             ]
             .spacing(10),
         )
         .padding(16)
+        .height(Length::Fill)
         .width(Length::Fixed(560.0))
         .style(|_| container::Style {
             background: Some(bg().into()),
@@ -216,7 +292,7 @@ impl Elba {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
-                .padding(iced::Padding { top: 50.0, ..Default::default() })
+                .padding(iced::Padding { top: 40.0, bottom: 40.0, ..Default::default() })
                 .style(|_| container::Style { background: Some(iced::Color { a: 0.55, ..bg() }.into()), ..Default::default() }),
         )
         .on_press(Message::SettingsToggle);
