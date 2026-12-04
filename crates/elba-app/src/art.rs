@@ -226,6 +226,72 @@ pub fn post_lines(t: f32) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------- unlocking
+
+/// Width of the progress bar, in `#` cells.
+const BAR: usize = 30;
+/// The bar runs from 95% to 100% over this long once the key is really derived.
+const FILL_SECS: f32 = 0.25;
+/// The lines after the bar appear within this long (at normal pace).
+const UNLOCK_TAIL_SECS: f32 = 1.1;
+
+/// How far the key derivation bar is, in percent, `t` seconds after the password was sent.
+/// The derivation has no progress of its own, so the bar follows the clock against the time the
+/// last unlock took (`est`), holds at 95% until the work is really done (`done_at`), then fills.
+pub fn unlock_percent(t: f32, est: f32, done_at: Option<f32>, speed: f32) -> u32 {
+    let run = |x: f32| 0.95 * (x / est.max(0.05)).clamp(0.0, 1.0);
+    let p = match done_at {
+        None => run(t),
+        Some(d) => {
+            let p0 = run(d);
+            p0 + (1.0 - p0) * ((t - d) * speed / FILL_SECS).clamp(0.0, 1.0)
+        }
+    };
+    (p * 100.0).round() as u32
+}
+
+/// Seconds after `done_at` when the whole unlock show is over.
+pub fn unlock_after(speed: f32) -> f32 {
+    (FILL_SECS + UNLOCK_TAIL_SECS) / speed.max(0.1)
+}
+
+/// The terminal screen shown while the vault opens. `t` is seconds since the password was sent,
+/// `done_at` the second the vault really opened (None while it is still working), `items` how
+/// many entries it holds. `speed` 1.0 is the full show, larger is quicker.
+pub fn unlock_lines(t: f32, est: f32, done_at: Option<f32>, items: usize, speed: f32) -> Vec<String> {
+    let pct = unlock_percent(t, est, done_at, speed);
+    let filled = (pct as usize * BAR + 50) / 100;
+    let bar: String = "#".repeat(filled) + &"-".repeat(BAR - filled);
+    let mut out = vec![
+        "ELBA/UNLOCK".to_string(),
+        String::new(),
+        "KEY DERIVATION  ARGON2ID".to_string(),
+        format!("[{bar}] {pct:>3}%"),
+    ];
+    let Some(d) = done_at else { return out };
+    // Seconds into the tail, at normal pace.
+    let u = ((t - d) * speed - FILL_SECS).max(0.0);
+    if pct < 100 {
+        return out;
+    }
+    out.push(String::new());
+    let line = |name: &str, tail: &str| format!("{name} {} {tail}", ".".repeat(34usize.saturating_sub(name.chars().count() + tail.chars().count())));
+    out.push(line("DECRYPTING VAULT", "OK"));
+    if u >= 0.15 {
+        out.push(line("VERIFYING INTEGRITY", "OK"));
+    }
+    if u >= 0.3 {
+        let k = ((u - 0.3) / 0.4).clamp(0.0, 1.0);
+        let n = (k * items as f32).round() as usize;
+        out.push(line("ENTRIES", &format!("{n:04}")));
+    }
+    if u >= 0.8 {
+        out.push(String::new());
+        out.push("ACCESS GRANTED".to_string());
+    }
+    out
+}
+
 /// The terminal intro (no self-test screen): HELLO, ELBA, SAY lines.
 pub fn cli_intro_total() -> f32 {
     HELLO_SECS + SWEEP_SECS + say_total()
@@ -256,6 +322,41 @@ mod tests {
             assert!(rows.contains(ch));
         }
         assert!(!rows.contains(['B', 'A', '0']));
+    }
+
+    #[test]
+    fn unlock_bar_follows_the_clock_holds_then_fills_to_a_hundred() {
+        // Still working: never reaches 100 and never goes backwards.
+        let mut last = 0;
+        for i in 0..40 {
+            let p = unlock_percent(i as f32 * 0.1, 1.0, None, 1.0);
+            assert!(p >= last && p <= 95, "{p}");
+            last = p;
+        }
+        assert_eq!(unlock_percent(10.0, 1.0, None, 1.0), 95);
+        // Done early: it fills from where it was.
+        assert!(unlock_percent(0.2, 1.0, Some(0.2), 1.0) < 25);
+        assert_eq!(unlock_percent(0.2 + FILL_SECS, 1.0, Some(0.2), 1.0), 100);
+        assert_eq!(unlock_percent(5.0, 1.0, Some(0.2), 1.0), 100);
+    }
+
+    #[test]
+    fn unlock_screen_grows_line_by_line_and_ends_granted() {
+        let a = unlock_lines(0.5, 1.0, None, 12, 1.0);
+        assert_eq!(a[0], "ELBA/UNLOCK");
+        assert!(a[3].starts_with('[') && a[3].ends_with('%'));
+        assert!(a.len() == 4);
+        let end = 0.3 + unlock_after(1.0);
+        let z = unlock_lines(end, 1.0, Some(0.3), 12, 1.0);
+        let all = z.join("\n");
+        assert!(all.contains("100%") && all.contains("ENTRIES") && all.contains("0012") && all.ends_with("ACCESS GRANTED"));
+        // Every row has the same width, so the bar does not wobble.
+        let w = |l: &Vec<String>| l[3].chars().count();
+        assert_eq!(w(&a), w(&z));
+        // Quicker pace ends sooner.
+        assert!(unlock_after(2.5) < unlock_after(1.0));
+        // Empty vault.
+        assert!(unlock_lines(end, 1.0, Some(0.3), 0, 1.0).join("").contains("0000"));
     }
 
     #[test]

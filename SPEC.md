@@ -734,3 +734,14 @@ DMG и инструкция Gatekeeper, затем Linux. **Windows послед
 - Hidden: `party` (also `rave`, `house`, `chaos`) in the palette. A looping show of 56 s (28 bars at 120 BPM): POST screen, HELLO, the ELBA logo, a DOS terminal (A>VER, A>DIR ...), a spectrum that follows the kick, a build, the credits (author and year), with the kick flashing the frame. Any key or click leaves (the first 0.7 s are ignored, so the key that started it does not end it). Locking also ends it.
 - Music: house at 120 BPM, synthesised in memory when the show starts (`elba_sound::party`; four on the floor, off-beat sub bass, dark hats, claps, stabs and an arpeggio in A minor, ducking under the kick), looped without a gap (`audio::play_loop`; macOS: two re-enqueued AudioQueue buffers, Linux: a pipe that never ends). Follows `sound off` and the volume. Not limited to the deep bass like the interface sounds (a track needs a body) but dark: nothing above a few kHz, checked by a test.
 - Not verified: how it sounds and feels; the macOS loop (type-checked only on Linux).
+
+## Stage 8f — Full splash at every start, the unlock show (done)
+
+- `splash = full` now means the whole intro (POST, HELLO, ELBA, the four lines) at every start, ending at the login; before, it only slowed the logo on the login screen. `short` and `off` are unchanged. A key skips the intro, Enter goes on.
+- Unlocking shows a terminal screen (`ELBA/UNLOCK`): `KEY DERIVATION ARGON2ID`, a `#` bar from 0 to 100 %, then `DECRYPTING VAULT ... OK`, `VERIFYING INTEGRITY ... OK`, `ENTRIES ... NNNN` (the real count) and `ACCESS GRANTED`; then the vault opens. The key derivation has no progress of its own, so the bar follows the clock against the time the last unlock took (`unlock_ms` in `settings.conf`), holds at 95 % until the engine really answers, then fills. Full pace for `full` (about 1.4 s after the answer), 2.5 times quicker for `short`, none for `off`. A key or click skips the end. A wrong password ends the show with the usual error. The show never delays the engine and never touches the password.
+- Not verified: how it feels on the Mac (timing, the skip).
+
+## Stage 8g — Auto-lock setting, About (done)
+
+- Settings panel: `Auto-lock` chips 1 min, 5 min, 10 min, 30 min, 1 hour, Never; palette `autolock [10m|2h|90s|never]`. Kept as `autolock = <seconds>` in `settings.conf` (absent: the engine's 5 minutes; 0 or `never`: no idle lock). Applied at once (`Command::SetAutoLock`) and after every unlock. "Never" only turns off the idle timer: locking at sleep and with the screen stays on, and the status line says so.
+- `ELBA/ABOUT` block in the panel: what Elba is, "Design & Dev by Kozak · since 2021", two links (the site and the Elba page) opened in the browser.

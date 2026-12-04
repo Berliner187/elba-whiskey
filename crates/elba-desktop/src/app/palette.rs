@@ -32,6 +32,8 @@ pub enum Hit {
     SortBy(elba_app::settings::Sort),
     /// Percent, 0 to 100.
     Volume(u32),
+    /// Idle seconds before the lock, 0 = never.
+    Autolock(u32),
     Theme(String),
     SplashMode(elba_app::settings::Splash),
     /// Make a password of this length and copy it.
@@ -90,6 +92,17 @@ impl Elba {
                     None => {
                         for n in [30, 50, 70, 85, 100] {
                             rows.push(row_of(&format!("Volume {n}%"), if n == now { "now" } else { "" }, Hit::Volume(n)));
+                        }
+                    }
+                }
+            }
+            "autolock" | "lock-after" => {
+                let now = self.autolock_now();
+                match arg.first().and_then(|a| Self::parse_autolock(a)) {
+                    Some(n) => rows.push(row_of(&format!("Auto-lock {}", Self::autolock_label(n)), "", Hit::Autolock(n))),
+                    None => {
+                        for (n, l) in Self::AUTOLOCK {
+                            rows.push(row_of(&format!("Auto-lock {l}"), if n == now { "now" } else { "" }, Hit::Autolock(n)));
                         }
                     }
                 }
@@ -212,6 +225,7 @@ impl Elba {
             }
             Hit::Sound(on) => self.set_sound(on),
             Hit::Volume(n) => self.set_volume(n),
+            Hit::Autolock(n) => self.set_autolock(n),
             Hit::Theme(n) => self.set_theme(&n),
             Hit::SortBy(m) => {
                 self.set_sort(m);
@@ -245,7 +259,7 @@ impl Elba {
     /// The box drawn over the vault.
     pub(super) fn palette_view<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
         let Some(p) = &self.palette else { return base };
-        let input = text_input("Type a command, or search  (new, note, gen 24, find x, theme, sort, volume, lock)", &p.query)
+        let input = text_input("Type a command, or search  (new, note, gen 24, find x, theme, sort, volume, autolock, lock)", &p.query)
             .id(FieldId::new("palette"))
             .on_input(Message::PaletteQuery)
             .size(16)

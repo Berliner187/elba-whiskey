@@ -3,8 +3,12 @@
 use super::{Elba, Kind, Message};
 use crate::theme::{self, a1, a3, a4, bg, blue, lav, mint};
 use elba_app::settings::{Sort, Splash};
+use elba_app::{Command};
 use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, text};
 use iced::{Border, Element, Length};
+
+const SITE: &str = "https://berliner187.github.io";
+const PROMO: &str = "https://berliner187.github.io/works/programming/elba/about";
 
 impl Elba {
     pub fn settings_open(&self) -> bool {
@@ -55,6 +59,71 @@ impl Elba {
         self.set_settings(st);
         self.resort();
         self.say(Kind::Ok, format!("Passwords are sorted by {}.", m.name()));
+    }
+
+    /// The idle times offered, in seconds (0 = never), with their labels.
+    pub(crate) const AUTOLOCK: [(u32, &'static str); 6] =
+        [(60, "1 min"), (300, "5 min"), (600, "10 min"), (1800, "30 min"), (3600, "1 hour"), (0, "Never")];
+
+    /// What the user typed: `5`, `5m`, `90s`, `2h`, `never`. Fifteen seconds to a day.
+    pub(crate) fn parse_autolock(w: &str) -> Option<u32> {
+        let w = w.trim().to_lowercase();
+        if matches!(w.as_str(), "never" | "off" | "0") {
+            return Some(0);
+        }
+        let (num, mult) = if let Some(n) = w.strip_suffix('h') {
+            (n, 3600)
+        } else if let Some(n) = w.strip_suffix('s') {
+            (n, 1)
+        } else {
+            (w.strip_suffix("min").or_else(|| w.strip_suffix('m')).unwrap_or(&w), 60)
+        };
+        let secs = num.trim().parse::<u32>().ok()?.checked_mul(mult)?;
+        (15..=86_400).contains(&secs).then_some(secs)
+    }
+
+    pub(crate) fn autolock_label(secs: u32) -> String {
+        Self::AUTOLOCK.iter().find(|(s, _)| *s == secs).map(|(_, l)| l.to_string()).unwrap_or_else(|| format!("{secs} s"))
+    }
+
+    /// What is in force now (the engine starts with 5 minutes).
+    pub(crate) fn autolock_now(&self) -> u32 {
+        self.settings.autolock.unwrap_or(300)
+    }
+
+    pub(crate) fn set_autolock(&mut self, secs: u32) {
+        let mut st = self.settings.clone();
+        st.autolock = Some(secs);
+        self.set_settings(st);
+        self.engine.send(Command::SetAutoLock(secs));
+        let note = if secs == 0 {
+            "Auto-lock is off: the vault stays open until you lock it. It still locks when the computer sleeps or the screen locks.".to_string()
+        } else {
+            let label = Self::autolock_label(secs);
+            format!("The vault locks after {label} without activity.")
+        };
+        self.say(if secs == 0 { Kind::Info } else { Kind::Ok }, note);
+    }
+
+    /// A link of the About block.
+    pub(super) fn open_link(&mut self, url: &'static str) {
+        if (self.url_launcher)(url) {
+            self.say(Kind::Ok, "Opened in the browser.");
+        } else {
+            self.say(Kind::Err, "Could not start the browser.");
+        }
+    }
+
+    fn link<'a>(&self, label: &'a str, url: &'static str) -> Element<'a, Message> {
+        button(text(label).size(13).color(blue()))
+            .padding([2, 0])
+            .on_press(Message::LinkOpen(url))
+            .style(|_, status| button::Style {
+                background: None,
+                text_color: if matches!(status, button::Status::Hovered | button::Status::Pressed) { a4() } else { blue() },
+                ..Default::default()
+            })
+            .into()
     }
 
     fn setting_row<'a>(&self, label: &'a str, chips: Vec<Element<'a, Message>>) -> Element<'a, Message> {
@@ -108,7 +177,7 @@ impl Elba {
             column![
                 text("ELBA/SETTINGS ~E").size(12).color(lav()),
                 text("THEME").size(12).color(a3()),
-                scrollable(themes).height(Length::Fixed(210.0)),
+                scrollable(themes).height(Length::Fixed(150.0)),
                 self.setting_row("Sound", vec![self.chip("On", on(st.sound), Message::SoundSet(true)), self.chip("Off", !st.sound, Message::SoundSet(false))]),
                 self.setting_row(
                     "Volume",
@@ -122,7 +191,16 @@ impl Elba {
                     "Sort",
                     [Sort::Name, Sort::Changed, Sort::Created].into_iter().map(|m| self.chip(m.name(), st.sort == m, Message::SortSet(m))).collect()
                 ),
+                self.setting_row(
+                    "Auto-lock",
+                    Self::AUTOLOCK.iter().map(|&(n, l)| self.chip(l, self.autolock_now() == n, Message::AutolockSet(n))).collect()
+                ),
                 text("Own themes: *.theme files in the \"themes\" folder next to the vault.").size(12).color(a3()),
+                container(text("")).height(Length::Fixed(1.0)).width(Length::Fill).style(|_| container::Style { background: Some(theme::line().into()), ..Default::default() }),
+                text("ELBA/ABOUT ~E").size(12).color(lav()),
+                text("Elba keeps your passwords, notes and files in one encrypted file on this computer. It has no network code at all.").size(13).color(a1()),
+                text("Design & Dev by Kozak  \u{b7}  since 2021").size(13).color(a4()),
+                row![self.link("berliner187.github.io", SITE), text("  \u{b7}  ").size(13).color(a3()), self.link("About Elba", PROMO)].align_y(iced::Alignment::Center),
             ]
             .spacing(10),
         )

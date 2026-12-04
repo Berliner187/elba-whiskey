@@ -8,6 +8,7 @@ mod import_view;
 pub mod notes;
 mod notes_view;
 pub mod party;
+mod unlock;
 mod settings_view;
 pub mod palette;
 
@@ -143,6 +144,10 @@ pub enum Message {
     SoundSet(bool),
     VolumeSet(u32),
     SplashSet(elba_app::settings::Splash),
+    /// Idle seconds before the vault locks itself; 0 = never.
+    AutolockSet(u32),
+    /// A link of the About block, opened in the browser.
+    LinkOpen(&'static str),
     SortSet(elba_app::settings::Sort),
     /// The address in the open entry was clicked.
     OpenUrl,
@@ -204,6 +209,8 @@ pub struct Elba {
     /// need the format upgrade (then the user confirms and we must send the password again).
     migrate_pw: Option<Zeroizing<String>>,
     busy: Option<&'static str>,
+    /// The show while the vault opens (see `unlock.rs`).
+    unlocking: Option<unlock::Unlocking>,
     status: Option<(String, Kind)>,
     t0: Instant,
     now: Instant,
@@ -309,7 +316,7 @@ impl Elba {
             // Synthesised in memory on its own thread; nothing is written anywhere.
             std::thread::spawn(move || elba_platform::audio::play(elba_sound::render(e, volume), elba_sound::RATE));
         }));
-        app.beep(if app.screen == Screen::Intro { elba_sound::Event::FirstRun } else { elba_sound::Event::Startup });
+        app.beep(if !app.path.exists() { elba_sound::Event::FirstRun } else { elba_sound::Event::Startup });
         let focus = app.focus_field();
         (app, focus)
     }
@@ -321,8 +328,9 @@ impl Elba {
     /// The clipboard is injected so tests can watch what would be copied and cleared.
     pub fn with_clipboard(path: PathBuf, opts: EngineOptions, clip: Box<dyn Clipboard>, clip_secs: u32) -> Elba {
         let now = Instant::now();
-        let screen = if path.exists() { Screen::Login } else { Screen::Intro };
         let settings = elba_app::settings::Settings::load(&path.with_file_name("settings.conf"));
+        // The full splash is the whole intro at every start; otherwise only a first start has it.
+        let screen = if path.exists() && settings.splash != elba_app::settings::Splash::Full { Screen::Login } else { Screen::Intro };
         let custom_themes = theme::load_dir(&path.with_file_name("themes"));
         theme::set(find_theme(&custom_themes, &settings.theme).unwrap_or(theme::ELBA));
         Elba {
@@ -366,6 +374,7 @@ impl Elba {
             sink: None,
             sounds: Vec::new(),
             busy: None,
+            unlocking: None,
             status: None,
             t0: now,
             now,
@@ -610,6 +619,7 @@ impl Elba {
         if self.hist_shown.map_or(false, |(_, t)| now >= t) {
             self.hist_shown = None;
         }
+        self.unlock_poll();
         self.autosave_note();
         self.files_poll();
         self.import_poll();
@@ -655,7 +665,7 @@ impl Elba {
             let total = Duration::from_secs_f32(art::intro_total() + 0.01);
             self.t0 = self.now.checked_sub(total).unwrap_or(self.t0);
         } else if enter {
-            self.go(Screen::Create);
+            self.go(if self.path.exists() { Screen::Login } else { Screen::Create });
             let settled = Duration::from_secs_f32(art::SETTLE_SECS + 0.01);
             self.t0 = self.now.checked_sub(settled).unwrap_or(self.t0);
         }
@@ -789,6 +799,12 @@ impl Elba {
                 return Task::none();
             }
         }
+        // While the vault opens only the clock and a skip are listened to.
+        if self.unlocking.is_some()
+            && !matches!(m, Message::Frame(_) | Message::Poll | Message::Mods(_) | Message::CloseRequested(_) | Message::Activity | Message::Enter)
+        {
+            return Task::none();
+        }
         if !matches!(m, Message::Frame(_) | Message::Poll) {
             self.touch();
         }
@@ -811,6 +827,7 @@ impl Elba {
             }
             Message::Frame(t) => {
                 self.now = t;
+                self.unlock_poll();
                 self.ensure_privacy();
             }
             Message::FocusSecond => task = iced::widget::operation::focus(FieldId::new("pw2")),
@@ -838,9 +855,12 @@ impl Elba {
             Message::SoundSet(b) => self.set_sound(b),
             Message::VolumeSet(n) => self.set_volume(n),
             Message::SplashSet(m) => self.set_splash(m),
+            Message::AutolockSet(n) => self.set_autolock(n),
+            Message::LinkOpen(u) => self.open_link(u),
             Message::SortSet(m) => self.set_sort(m),
             Message::OpenUrl => self.open_url(),
             Message::Activity => {
+                self.unlock_skip();
                 if self.screen == Screen::Intro {
                     self.intro_key(false);
                 }
@@ -1057,7 +1077,7 @@ impl Elba {
     }
 
     fn submit(&mut self) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.unlocking.is_some() {
             return;
         }
         match self.screen {
@@ -1069,6 +1089,7 @@ impl Elba {
                 let pw = self.pw.take();
                 self.migrate_pw = Some(Zeroizing::new(pw.to_string()));
                 self.busy = Some("Unlocking...");
+                self.unlock_begin();
                 let path = self.path.clone();
                 self.send(Command::Unlock { path, password: pw }, Purpose::Unlock);
             }
@@ -1113,6 +1134,7 @@ impl Elba {
 
     fn reset_session(&mut self) {
         self.party = None;
+        self.unlocking = None;
         // Nothing secret may outlive the session: clipboard (if still ours), revealed text, data.
         self.guard.flush(self.clip.as_mut());
         self.reveal_until = None;
@@ -1143,6 +1165,10 @@ impl Elba {
         self.selected = None;
         self.detail = None;
         self.go(Screen::Vault);
+        // The user's choice of the idle time (the engine starts with its own default).
+        if let Some(n) = self.settings.autolock {
+            self.engine.send(Command::SetAutoLock(n));
+        }
     }
 
     fn on_reply(&mut self, why: Purpose, reply: Reply) {
@@ -1150,11 +1176,17 @@ impl Elba {
         match (why, reply) {
             (Purpose::Unlock, Reply::Unlocked(info)) => {
                 self.migrate_pw = None;
-                self.enter_vault(info);
                 self.beep(elba_sound::Event::Unlock);
-                self.say(Kind::Ok, "Unlocked.");
+                // With the show on, the vault opens when it ends.
+                if let Some(info) = self.unlock_done(info) {
+                    self.enter_vault(info);
+                    self.say(Kind::Ok, "Unlocked.");
+                }
             }
-            (Purpose::Unlock, Reply::NeedsMigration) => self.go(Screen::Migrate),
+            (Purpose::Unlock, Reply::NeedsMigration) => {
+                self.unlocking = None;
+                self.go(Screen::Migrate)
+            }
             (Purpose::Create, Reply::Unlocked(info)) => {
                 self.enter_vault(info);
                 self.beep(elba_sound::Event::Unlock);
@@ -1244,6 +1276,7 @@ impl Elba {
             }
             (why, Reply::Err(e)) => {
                 self.migrate_pw = None;
+                self.unlocking = None;
                 let text = match e {
                     Error::WrongPasswordOrCorrupt => "Wrong password, or this is not a vault file.".to_string(),
                     Error::Locked => "The vault is open in another process.".to_string(),
@@ -1314,7 +1347,7 @@ impl Elba {
         let animating = match self.screen {
             Screen::Vault => self.party.is_some(),
             Screen::Intro => self.intro_running(),
-            _ => !logo::is_done(self.logo_t()),
+            _ => self.unlocking.is_some() || !logo::is_done(self.logo_t()),
         };
         if animating {
             subs.push(iced::window::frames().map(Message::Frame));
@@ -1339,6 +1372,7 @@ impl Elba {
     pub fn view(&self) -> Element<'_, Message> {
         let body: Element<Message> = match self.screen {
             Screen::Intro => self.view_intro(),
+            Screen::Login if self.unlocking.is_some() => self.view_unlock(),
             Screen::Login => self.view_login(),
             Screen::Create => self.view_create(),
             Screen::Migrate => self.view_migrate(),

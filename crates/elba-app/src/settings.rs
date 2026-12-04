@@ -71,11 +71,16 @@ pub struct Settings {
     pub splash: Splash,
     /// 0.0 to 1.0. Quiet by default.
     pub volume: f32,
+    /// How long the last unlock took, in milliseconds. Only paces the unlock animation.
+    pub unlock_ms: u32,
+    /// Idle seconds before the vault locks itself; 0 = never. `None`: the user has not chosen, the
+    /// engine's default applies (5 minutes).
+    pub autolock: Option<u32>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { sound: true, splash: Splash::Short, volume: 0.8, sort: Sort::Name, theme: "Elba".to_string() }
+        Settings { sound: true, splash: Splash::Short, volume: 0.8, sort: Sort::Name, theme: "Elba".to_string(), unlock_ms: 1200, autolock: None }
     }
 }
 
@@ -109,6 +114,19 @@ impl Settings {
                         s.sort = p;
                     }
                 }
+                "autolock" => {
+                    let w = v.to_ascii_lowercase();
+                    if matches!(w.as_str(), "never" | "off") {
+                        s.autolock = Some(0);
+                    } else if let Ok(x) = w.parse::<u32>() {
+                        s.autolock = Some(x.min(86_400));
+                    }
+                }
+                "unlock_ms" => {
+                    if let Ok(x) = v.parse::<u32>() {
+                        s.unlock_ms = x.clamp(100, 10_000);
+                    }
+                }
                 "volume" => {
                     if let Ok(x) = v.parse::<f32>() {
                         if x.is_finite() {
@@ -129,13 +147,18 @@ impl Settings {
         }
         let tmp = path.with_extension("conf.tmp");
         let text = format!(
-            "# Elba preferences. Nothing secret lives here.\nsound = {}\nsplash = {}\nvolume = {:.2}\nsort = {}\ntheme = {}\n",
+            "# Elba preferences. Nothing secret lives here.\nsound = {}\nsplash = {}\nvolume = {:.2}\nsort = {}\ntheme = {}\nunlock_ms = {}\n",
             if self.sound { "on" } else { "off" },
             self.splash.name(),
             self.volume,
             self.sort.name(),
-            self.theme
+            self.theme,
+            self.unlock_ms
         );
+        let text = match self.autolock {
+            Some(n) => format!("{text}autolock = {n}\n"),
+            None => text,
+        };
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(text.as_bytes())?;

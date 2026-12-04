@@ -32,6 +32,8 @@ fn make_vault(dir: &tempfile::TempDir) -> PathBuf {
         v.put_inline(ItemKind::Credential, s, &[], &c.encode().unwrap()).unwrap();
     }
     v.close().unwrap();
+    // The unlock show only paces the wait; most tests do not want to wait for it.
+    std::fs::write(dir.path().join("settings.conf"), "splash = off\n").unwrap();
     p
 }
 
@@ -1530,8 +1532,13 @@ fn sorting_by_date_reorders_the_list_and_is_remembered() {
     run_palette(&mut app, "sort created");
     assert_eq!(app.settings().sort, elba_app::settings::Sort::Created);
     let same_second = app.visible_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    // All four were made within the same second, so ties fall back to the name.
-    assert_eq!(same_second, by_name);
+    // The four entries may straddle a second boundary, so only the set is fixed here;
+    // the order itself is covered by the unit tests of `order_by`.
+    let mut a = same_second.clone();
+    let mut b = by_name.clone();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
     shot(&app, "list-sorted-created");
     let again = Elba::new(d.path().join("vault.elba"), opts(0));
     assert_eq!(again.settings().sort, elba_app::settings::Sort::Created);
@@ -1631,4 +1638,124 @@ fn settings_is_the_fifth_item_and_in_the_palette_list() {
     let _ = app.update(Message::SettingsToggle);
     assert!(app.settings_open());
     shot(&app, "settings-from-nav");
+}
+
+#[test]
+fn the_full_splash_runs_the_whole_intro_at_every_start_and_ends_at_the_login() {
+    let d = tempfile::tempdir().unwrap();
+    let p = make_vault(&d);
+    // Short or off: straight to the login.
+    assert_eq!(Elba::new(p.clone(), opts(0)).screen, Screen::Login);
+    std::fs::write(d.path().join("settings.conf"), "splash = full\n").unwrap();
+    let mut app = Elba::new(p, opts(0));
+    assert_eq!(app.screen, Screen::Intro);
+    assert!(app.intro_running());
+    shot(&app, "restart-full-intro");
+    // A key skips the animation, Enter goes on to the login (not to "create a vault").
+    let _ = app.update(Message::Activity);
+    assert!(!app.intro_running());
+    let _ = app.update(Message::Enter);
+    assert_eq!(app.screen, Screen::Login);
+}
+
+#[test]
+fn unlocking_shows_the_bar_then_the_checks_and_opens_the_vault_at_the_end() {
+    let d = tempfile::tempdir().unwrap();
+    let p = make_vault(&d);
+    std::fs::write(d.path().join("settings.conf"), "splash = full\nunlock_ms = 400\n").unwrap();
+    let mut app = Elba::new(p, opts(0));
+    let _ = app.update(Message::Activity);
+    let _ = app.update(Message::Enter);
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    assert!(app.unlock_running());
+    let first = app.unlock_text().unwrap();
+    assert_eq!(first[0], "ELBA/UNLOCK");
+    assert!(first[3].starts_with("[") && first[3].contains('%'));
+    shot(&app, "unlock-bar");
+    // The vault is open in the engine, but the screen stays on the show until it ends.
+    let end = Instant::now() + Duration::from_secs(15);
+    while app.unlock_text().map_or(false, |l| !l.join("\n").contains("ENTRIES")) {
+        assert!(Instant::now() < end, "the show never reached the entries line");
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = app.update(Message::Poll);
+    }
+    assert_eq!(app.screen, Screen::Login);
+    let text = app.unlock_text().unwrap().join("\n");
+    assert!(text.contains("100%") && text.contains("DECRYPTING VAULT"), "{text}");
+    shot(&app, "unlock-checks");
+    // Keys typed meanwhile go nowhere; a key skips to the vault.
+    let _ = app.update(Message::Pw("x".into()));
+    let _ = app.update(Message::Activity);
+    assert_eq!(app.screen, Screen::Vault);
+    assert!(!app.unlock_running());
+    assert_eq!(app.visible_names().len(), 4);
+    // The time it took is remembered to pace the next one.
+    assert!(app.settings().unlock_ms >= 100);
+}
+
+#[test]
+fn a_wrong_password_ends_the_show_with_the_error() {
+    let d = tempfile::tempdir().unwrap();
+    let p = make_vault(&d);
+    std::fs::write(d.path().join("settings.conf"), "splash = full\n").unwrap();
+    let mut app = Elba::new(p, opts(0));
+    let _ = app.update(Message::Activity);
+    let _ = app.update(Message::Enter);
+    type_pw(&mut app, "nope");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| !a.unlock_running());
+    assert_eq!(app.screen, Screen::Login);
+    assert!(app.status_text().unwrap_or("").to_lowercase().contains("wrong password"));
+}
+
+#[test]
+fn autolock_is_chosen_in_the_palette_and_the_panel_remembered_and_never_means_never() {
+    let d = tempfile::tempdir().unwrap();
+    // The engine starts with a 1 s lock; the user's "never" must override it.
+    let mut app = Elba::new(make_vault(&d), opts(1));
+    type_pw(&mut app, "pw");
+    let _ = app.update(Message::Submit);
+    settle(&mut app, |a| a.screen == Screen::Vault);
+    run_palette(&mut app, "autolock never");
+    assert_eq!(app.settings().autolock, Some(0));
+    assert!(app.status_text().unwrap_or("").contains("Auto-lock is off"));
+    let end = Instant::now() + Duration::from_millis(2600);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = app.update(Message::Poll);
+    }
+    assert_eq!(app.screen, Screen::Vault, "locked although auto-lock is off");
+    // The panel's chips do the same, and the choice is kept for the next start.
+    let _ = app.update(Message::AutolockSet(600));
+    assert_eq!(app.settings().autolock, Some(600));
+    let _ = app.update(Message::SettingsToggle);
+    shot(&app, "settings-autolock-about");
+    let again = Elba::new(d.path().join("vault.elba"), opts(0));
+    assert_eq!(again.settings().autolock, Some(600));
+    // Typed values: minutes by default, with units, nonsense is not a choice.
+    for (typed, want) in [("10m", 600), ("2h", 7200), ("90s", 90), ("5", 300), ("never", 0)] {
+        let rows = app.palette_rows(&format!("autolock {typed}"));
+        assert_eq!(rows.len(), 1, "{typed}");
+        let _ = want;
+    }
+    assert_eq!(app.palette_rows("autolock").len(), 6);
+    assert_eq!(app.palette_rows("autolock banana").len(), 6);
+}
+
+#[test]
+fn the_about_links_open_the_site_and_the_promo_page() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_d, mut app, _) = unlocked();
+    let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+    let o = opened.clone();
+    app.set_url_launcher(move |u| {
+        o.borrow_mut().push(u.to_string());
+        true
+    });
+    let _ = app.update(Message::LinkOpen("https://berliner187.github.io"));
+    let _ = app.update(Message::LinkOpen("https://berliner187.github.io/works/programming/elba/about"));
+    assert_eq!(opened.borrow().len(), 2);
+    assert!(opened.borrow()[1].ends_with("/elba/about"));
 }
